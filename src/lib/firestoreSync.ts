@@ -11,11 +11,92 @@ import {
   where,
   runTransaction
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, auth } from './firebase';
 import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, DirectMessage, HelpDeskInquiry, FollowRecord, ChatGroup } from '../types';
 import { isDemoUser, isDemoPost, isDemoNickname, isDemoComment, isDemoVerificationRequest, isDemoMarketplaceItem, isDemoDirectMessage } from '../utils/postGenerator';
 import { isModulaAccount, sanitizeModulaProfile } from '../utils/userDbUtils';
 import { mergeUsers, isPostDeletedLocally, isCommentDeletedLocally } from '../utils/apiSync';
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+const FIREBASE_ADMIN_EMAIL = 'adepojufatih33@gmail.com';
+
+function hasFirebaseAuth(): boolean {
+  return Boolean(auth?.currentUser);
+}
+
+function isFirebaseAdmin(): boolean {
+  return Boolean(
+    auth?.currentUser &&
+      auth.currentUser.emailVerified &&
+      auth.currentUser.email === FIREBASE_ADMIN_EMAIL
+  );
+}
+
+function isPermissionDeniedError(err: any): boolean {
+  return (
+    err?.code === 'permission-denied' ||
+    String(err?.message || '').toLowerCase().includes('missing or insufficient permissions')
+  );
+}
+
+function logFirestoreError(error: unknown, operationType: OperationType, path: string | null): void {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  if (isPermissionDeniedError(error)) {
+    console.warn('Firestore Error:', JSON.stringify(errInfo));
+  } else {
+    console.error('Firestore Error:', JSON.stringify(errInfo));
+  }
+}
+
+function stripPasswordsForFirestore<T extends Record<string, any>>(data: T): T {
+  if (!data || typeof data !== 'object') return data;
+  const copy: any = { ...data };
+  delete copy.password;
+  delete copy.savedPassword;
+  delete copy.passwordHash;
+  return copy;
+}
 
 // Collection references
 const USERS_COL = 'users';
@@ -38,6 +119,7 @@ const VERIFICATION_SETTINGS_DOC = 'verification_settings';
  * Subscribe to all users in Firestore in real-time
  */
 export function subscribeUsers(onUpdate: (users: UserProfile[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(collection(db, USERS_COL), (snapshot) => {
     const list: UserProfile[] = [];
     snapshot.forEach((docSnap) => {
@@ -82,6 +164,7 @@ export function subscribeUsers(onUpdate: (users: UserProfile[]) => void) {
  * Real-time listener for permanently deleted users across all devices
  */
 export function subscribeDeletedUsers(onUpdate: (deletedList: { id?: string; nickname?: string; studentEmail?: string }[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(collection(db, DELETED_USERS_COL), (snapshot) => {
     const list: any[] = [];
     snapshot.forEach((docSnap) => {
@@ -112,6 +195,7 @@ function sanitizeForFirestore<T>(data: T): T {
  * Permanently purge any stale department/level on the @modula document in Firestore
  */
 export async function cleanupModulaFirestoreDoc(): Promise<void> {
+  if (!isFirebaseAdmin()) return;
   try {
     const cleanAdminData = {
       department: '',
@@ -123,7 +207,7 @@ export async function cleanupModulaFirestoreDoc(): Promise<void> {
     await setDoc(doc(db, USERS_COL, 'usr_admin_modula'), cleanAdminData, { merge: true });
     await setDoc(doc(db, USERS_COL, 'modula'), cleanAdminData, { merge: true });
   } catch (err) {
-    console.error('Error cleaning up modula in Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, `${USERS_COL}/usr_admin_modula`);
   }
 }
 
@@ -131,15 +215,18 @@ export async function cleanupModulaFirestoreDoc(): Promise<void> {
  * Save single user to Firestore
  */
 export async function saveUserToFirestore(user: UserProfile, oldNickname?: string): Promise<void> {
+  if (!hasFirebaseAuth()) return;
   if (!user || (!user.id && !user.nickname) || isDemoUser(user) || isDemoNickname(user.nickname)) return;
   const isMod = isModulaAccount(user);
   const targetUser = isMod ? sanitizeModulaProfile(user) : user;
   const docId = targetUser.id || targetUser.nickname.toLowerCase().replace(/[^a-z0-9_]/g, '');
-  const cleanUser = sanitizeForFirestore({ 
-    ...targetUser, 
-    id: targetUser.id || docId,
-    updatedAt: targetUser.updatedAt || new Date().toISOString(),
-  });
+  const cleanUser = stripPasswordsForFirestore(
+    sanitizeForFirestore({
+      ...targetUser,
+      id: targetUser.id || docId,
+      updatedAt: targetUser.updatedAt || new Date().toISOString(),
+    })
+  );
   try {
     await setDoc(doc(db, USERS_COL, docId), cleanUser, { merge: true });
     // Clean up any stale duplicate nickname-named document if distinct to avoid duplicate records
@@ -153,11 +240,11 @@ export async function saveUserToFirestore(user: UserProfile, oldNickname?: strin
         await deleteDoc(doc(db, USERS_COL, oldNickDocId)).catch(() => {});
       }
     }
-    if (isMod) {
+    if (isMod && isFirebaseAdmin()) {
       await cleanupModulaFirestoreDoc().catch(() => {});
     }
   } catch (err) {
-    console.error('Error saving user to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, `${USERS_COL}/${docId}`);
   }
 }
 
@@ -165,6 +252,7 @@ export async function saveUserToFirestore(user: UserProfile, oldNickname?: strin
  * Save multiple users to Firestore
  */
 export async function saveUsersBatchToFirestore(users: UserProfile[]): Promise<void> {
+  if (!hasFirebaseAuth()) return;
   const nonDemoUsers = (users || []).filter((u) => !isDemoUser(u) && !isDemoNickname(u.nickname));
   if (!nonDemoUsers || nonDemoUsers.length === 0) return;
   try {
@@ -173,16 +261,18 @@ export async function saveUsersBatchToFirestore(users: UserProfile[]): Promise<v
     nonDemoUsers.forEach((rawUser) => {
       const user = isModulaAccount(rawUser) ? sanitizeModulaProfile(rawUser) : rawUser;
       const docId = user.id || user.nickname.toLowerCase().replace(/[^a-z0-9_]/g, '');
-      const cleanUser = sanitizeForFirestore({ 
-        ...user, 
-        id: user.id || docId,
-        updatedAt: user.updatedAt || nowIso,
-      });
+      const cleanUser = stripPasswordsForFirestore(
+        sanitizeForFirestore({
+          ...user,
+          id: user.id || docId,
+          updatedAt: user.updatedAt || nowIso,
+        })
+      );
       batch.set(doc(db, USERS_COL, docId), cleanUser, { merge: true });
     });
     await batch.commit();
   } catch (err) {
-    console.error('Error saving batch users to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, USERS_COL);
   }
 }
 
@@ -190,6 +280,7 @@ export async function saveUsersBatchToFirestore(users: UserProfile[]): Promise<v
  * Fetch all registered users from Firestore database
  */
 export async function fetchUsersFromFirestore(): Promise<UserProfile[]> {
+  if (!hasFirebaseAuth()) return [];
   try {
     const [snap, delSnap] = await Promise.all([
       getDocs(collection(db, USERS_COL)),
@@ -258,6 +349,7 @@ export async function fetchUserFromFirestore(searchKey: string): Promise<UserPro
  * Delete single user completely from Firestore
  */
 export async function deleteUserFromFirestore(userId: string, nickname?: string, studentEmail?: string): Promise<void> {
+  if (!hasFirebaseAuth()) return;
   try {
     const cleanNick = nickname ? nickname.toLowerCase().replace(/^@/, '') : '';
     const cleanEmail = studentEmail ? studentEmail.toLowerCase().trim() : '';
@@ -474,11 +566,11 @@ export async function deleteUserFromFirestore(userId: string, nickname?: string,
  * Delete comment from Firestore
  */
 export async function deleteCommentFromFirestore(commentId: string): Promise<void> {
-  if (!commentId) return;
+  if (!hasFirebaseAuth() || !commentId) return;
   try {
     await deleteDoc(doc(db, COMMENTS_COL, commentId));
   } catch (err) {
-    console.error('Error deleting comment from Firestore:', err);
+    logFirestoreError(err, OperationType.DELETE, `${COMMENTS_COL}/${commentId}`);
   }
 }
 
@@ -486,11 +578,11 @@ export async function deleteCommentFromFirestore(commentId: string): Promise<voi
  * Delete direct message from Firestore
  */
 export async function deleteDirectMessageFromFirestore(messageId: string): Promise<void> {
-  if (!messageId) return;
+  if (!hasFirebaseAuth() || !messageId) return;
   try {
     await deleteDoc(doc(db, DIRECT_MESSAGES_COL, messageId));
   } catch (err) {
-    console.error('Error deleting direct message from Firestore:', err);
+    logFirestoreError(err, OperationType.DELETE, `${DIRECT_MESSAGES_COL}/${messageId}`);
   }
 }
 
@@ -498,11 +590,11 @@ export async function deleteDirectMessageFromFirestore(messageId: string): Promi
  * Delete report from Firestore
  */
 export async function deleteReportFromFirestore(reportId: string): Promise<void> {
-  if (!reportId) return;
+  if (!hasFirebaseAuth() || !reportId) return;
   try {
     await deleteDoc(doc(db, REPORTS_COL, reportId));
   } catch (err) {
-    console.error('Error deleting report from Firestore:', err);
+    logFirestoreError(err, OperationType.DELETE, `${REPORTS_COL}/${reportId}`);
   }
 }
 
@@ -510,6 +602,7 @@ export async function deleteReportFromFirestore(reportId: string): Promise<void>
  * Subscribe to Posts in Firestore in real-time
  */
 export function subscribePosts(onUpdate: (posts: Post[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(collection(db, POSTS_COL), (snapshot) => {
     const list: Post[] = [];
     snapshot.forEach((docSnap) => {
@@ -540,7 +633,7 @@ export function subscribePosts(onUpdate: (posts: Post[]) => void) {
  * Fetch single post from Firestore by ID (deep-linking & sharing)
  */
 export async function getPostFromFirestore(postId: string): Promise<Post | null> {
-  if (!postId || isPostDeletedLocally(postId)) return null;
+  if (!hasFirebaseAuth() || !postId || isPostDeletedLocally(postId)) return null;
   try {
     const snap = await getDoc(doc(db, POSTS_COL, postId));
     if (snap.exists()) {
@@ -555,7 +648,7 @@ export async function getPostFromFirestore(postId: string): Promise<Post | null>
       }
     }
   } catch (err) {
-    console.error('Error fetching post from Firestore:', err);
+    logFirestoreError(err, OperationType.GET, `${POSTS_COL}/${postId}`);
   }
   return null;
 }
@@ -564,7 +657,7 @@ export async function getPostFromFirestore(postId: string): Promise<Post | null>
  * Save single post to Firestore
  */
 export async function savePostToFirestore(post: Post): Promise<boolean> {
-  if (!post || !post.id || isDemoPost(post) || isPostDeletedLocally(post.id)) return false;
+  if (!hasFirebaseAuth() || !post || !post.id || isDemoPost(post) || isPostDeletedLocally(post.id)) return false;
   try {
     const cleanPost: any = sanitizeForFirestore(post);
     // CRITICAL: Personal per-user flags must never be persisted to Firestore on shared documents
@@ -582,7 +675,7 @@ export async function savePostToFirestore(post: Post): Promise<boolean> {
     await setDoc(doc(db, POSTS_COL, post.id), cleanPost, { merge: true });
     return true;
   } catch (err) {
-    console.error('Error saving post to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, `${POSTS_COL}/${post.id}`);
     return false;
   }
 }
@@ -591,7 +684,7 @@ export async function savePostToFirestore(post: Post): Promise<boolean> {
  * Update only a post's commentsCount in Firestore without overwriting concurrent likes/reposts
  */
 export async function updatePostCommentsCountInFirestore(postId: string, commentsCount: number): Promise<void> {
-  if (!postId || isPostDeletedLocally(postId)) return;
+  if (!hasFirebaseAuth() || !postId || isPostDeletedLocally(postId)) return;
   try {
     const safeCount = Math.max(0, Number(commentsCount) || 0);
     await setDoc(
@@ -623,7 +716,7 @@ export async function togglePostLikeInFirestore(
   fallbackLikedBy?: string[]
 ): Promise<{ likedBy: string[]; likesCount: number; updatedAt: string } | null> {
   const cleanKey = normalizeLikeKey(userKey);
-  if (!postId || !cleanKey || isPostDeletedLocally(postId)) return null;
+  if (!hasFirebaseAuth() || !postId || !cleanKey || isPostDeletedLocally(postId)) return null;
 
   const aliasSet = new Set<string>([cleanKey]);
   userAliases.forEach((a) => {
@@ -689,7 +782,7 @@ export async function toggleCommentLikeInFirestore(
   fallbackLikedBy?: string[]
 ): Promise<{ likedBy: string[]; likesCount: number; updatedAt: string } | null> {
   const cleanKey = normalizeLikeKey(userKey);
-  if (!commentId || !cleanKey || isCommentDeletedLocally(commentId)) return null;
+  if (!hasFirebaseAuth() || !commentId || !cleanKey || isCommentDeletedLocally(commentId)) return null;
 
   const aliasSet = new Set<string>([cleanKey]);
   userAliases.forEach((a) => {
@@ -749,6 +842,7 @@ export async function toggleCommentLikeInFirestore(
  * Fetch all posts from Firestore (one-shot fallback/hydration)
  */
 export async function fetchPostsFromFirestore(): Promise<Post[]> {
+  if (!hasFirebaseAuth()) return [];
   try {
     const snap = await getDocs(collection(db, POSTS_COL));
     const list: Post[] = [];
@@ -774,6 +868,7 @@ export async function fetchPostsFromFirestore(): Promise<Post[]> {
  * Fetch all comments from Firestore (one-shot fallback/hydration)
  */
 export async function fetchCommentsFromFirestore(): Promise<Comment[]> {
+  if (!hasFirebaseAuth()) return [];
   try {
     const snap = await getDocs(collection(db, COMMENTS_COL));
     const list: Comment[] = [];
@@ -796,7 +891,7 @@ export async function fetchCommentsFromFirestore(): Promise<Comment[]> {
  * Delete post from Firestore
  */
 export async function deletePostFromFirestore(postId: string): Promise<void> {
-  if (!postId) return;
+  if (!hasFirebaseAuth() || !postId) return;
   try {
     await deleteDoc(doc(db, POSTS_COL, postId));
     // Also delete any comments associated with this post in Firestore
@@ -817,6 +912,7 @@ export async function deletePostFromFirestore(postId: string): Promise<void> {
  * Subscribe to Comments in Firestore
  */
 export function subscribeComments(onUpdate: (comments: Comment[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(collection(db, COMMENTS_COL), (snapshot) => {
     const list: Comment[] = [];
     snapshot.forEach((docSnap) => {
@@ -842,7 +938,7 @@ export function subscribeComments(onUpdate: (comments: Comment[]) => void) {
  * Save comment to Firestore
  */
 export async function saveCommentToFirestore(comment: Comment): Promise<boolean> {
-  if (!comment || !comment.id || isDemoComment(comment) || isCommentDeletedLocally(comment.id)) return false;
+  if (!hasFirebaseAuth() || !comment || !comment.id || isDemoComment(comment) || isCommentDeletedLocally(comment.id)) return false;
   try {
     const cleanComment: any = sanitizeForFirestore(comment);
     delete cleanComment.isLikedByMe;
@@ -868,6 +964,7 @@ export async function saveCommentToFirestore(comment: Comment): Promise<boolean>
  * Subscribe to Marketplace Approved Items
  */
 export function subscribeMarketplaceApproved(onUpdate: (items: MarketplaceItem[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     collection(db, MARKETPLACE_APPROVED_COL),
     (snapshot) => {
@@ -887,21 +984,21 @@ export function subscribeMarketplaceApproved(onUpdate: (items: MarketplaceItem[]
 }
 
 export async function saveMarketplaceApprovedToFirestore(item: MarketplaceItem): Promise<void> {
-  if (!item || !item.id || isDemoMarketplaceItem(item)) return;
+  if (!hasFirebaseAuth() || !item || !item.id || isDemoMarketplaceItem(item)) return;
   try {
     await setDoc(doc(db, MARKETPLACE_APPROVED_COL, item.id), sanitizeForFirestore(item), { merge: true });
   } catch (err) {
-    console.error('Error saving marketplace item to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, `${MARKETPLACE_APPROVED_COL}/${item.id}`);
   }
 }
 
 export async function deleteMarketplaceApprovedFromFirestore(itemId: string): Promise<void> {
-  if (!itemId) return;
+  if (!hasFirebaseAuth() || !itemId) return;
   try {
     await deleteDoc(doc(db, MARKETPLACE_APPROVED_COL, itemId));
     await deleteDoc(doc(db, MARKETPLACE_PENDING_COL, itemId));
   } catch (err) {
-    console.error('Error deleting marketplace item from Firestore:', err);
+    logFirestoreError(err, OperationType.DELETE, `${MARKETPLACE_APPROVED_COL}/${itemId}`);
   }
 }
 
@@ -909,6 +1006,7 @@ export async function deleteMarketplaceApprovedFromFirestore(itemId: string): Pr
  * Subscribe to Verification Requests
  */
 export function subscribeVerificationRequests(onUpdate: (reqs: VerificationRequest[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     collection(db, VERIFICATIONS_COL),
     (snapshot) => {
@@ -934,16 +1032,16 @@ export function subscribeVerificationRequests(onUpdate: (reqs: VerificationReque
 }
 
 export async function saveVerificationRequestToFirestore(req: VerificationRequest): Promise<void> {
-  if (!req || !req.id) return;
+  if (!hasFirebaseAuth() || !req || !req.id) return;
   try {
     await setDoc(doc(db, VERIFICATIONS_COL, req.id), sanitizeForFirestore(req), { merge: true });
   } catch (err) {
-    console.error('Error saving verification request to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, `${VERIFICATIONS_COL}/${req.id}`);
   }
 }
 
 export async function saveVerificationRequestsBatchToFirestore(reqs: VerificationRequest[]): Promise<void> {
-  if (!reqs || reqs.length === 0) return;
+  if (!hasFirebaseAuth() || !reqs || reqs.length === 0) return;
   try {
     const batch = writeBatch(db);
     reqs.forEach((r) => {
@@ -953,21 +1051,21 @@ export async function saveVerificationRequestsBatchToFirestore(reqs: Verificatio
     });
     await batch.commit();
   } catch (err) {
-    console.error('Error batch saving verification requests to Firestore:', err);
+    logFirestoreError(err, OperationType.WRITE, VERIFICATIONS_COL);
   }
 }
 
 export async function deleteVerificationRequestFromFirestore(requestId: string): Promise<void> {
-  if (!requestId) return;
+  if (!hasFirebaseAuth() || !requestId) return;
   try {
     await deleteDoc(doc(db, VERIFICATIONS_COL, requestId));
   } catch (err) {
-    console.error('Error deleting verification request from Firestore:', err);
+    logFirestoreError(err, OperationType.DELETE, `${VERIFICATIONS_COL}/${requestId}`);
   }
 }
 
 export async function fetchPostByIdFromFirestore(postId: string): Promise<Post | null> {
-  if (!postId) return null;
+  if (!hasFirebaseAuth() || !postId) return null;
   try {
     const postRef = doc(db, POSTS_COL, postId);
     const snap = await getDoc(postRef);
@@ -978,7 +1076,7 @@ export async function fetchPostByIdFromFirestore(postId: string): Promise<Post |
       }
     }
   } catch (err) {
-    console.error('Error fetching post by ID from Firestore:', err);
+    logFirestoreError(err, OperationType.GET, `${POSTS_COL}/${postId}`);
   }
   return null;
 }
@@ -987,6 +1085,7 @@ export async function fetchPostByIdFromFirestore(postId: string): Promise<Post |
  * Initial seed check: if Firestore is empty, seed initial users & posts into Firestore
  */
 export async function seedFirestoreInitialDataIfNeeded(initialUsers: UserProfile[], initialPosts: Post[]) {
+  if (!isFirebaseAdmin()) return;
   try {
     const validUsers = (initialUsers || []).filter((u) => !isDemoUser(u) && !isDemoNickname(u.nickname));
     const usersSnap = await getDocs(collection(db, USERS_COL));
@@ -1004,7 +1103,7 @@ export async function seedFirestoreInitialDataIfNeeded(initialUsers: UserProfile
       }
     }
   } catch (err) {
-    console.error('Error seeding initial Firestore data:', err);
+    logFirestoreError(err, OperationType.WRITE, USERS_COL);
   }
 }
 
@@ -1012,6 +1111,7 @@ export async function seedFirestoreInitialDataIfNeeded(initialUsers: UserProfile
  * Purge all non-admin users and all posts/content from Firestore
  */
 export async function purgeAllExceptAdminFromFirestore(): Promise<void> {
+  if (!isFirebaseAdmin()) return;
   try {
     const usersSnap = await getDocs(collection(db, USERS_COL));
     usersSnap.forEach((docSnap) => {
@@ -1049,6 +1149,7 @@ export async function purgeAllExceptAdminFromFirestore(): Promise<void> {
  * Purge all demo accounts and demo content from Firestore
  */
 export async function purgeDemoAccountsFromFirestore(): Promise<void> {
+  if (!isFirebaseAdmin()) return;
   try {
     const usersSnap = await getDocs(collection(db, USERS_COL));
     usersSnap.forEach((docSnap) => {
@@ -1120,7 +1221,7 @@ export function subscribeDirectMessagesByConversation(
   onUpdate: (messages: DirectMessage[]) => void,
   onError?: (err: any) => void
 ) {
-  if (!conversationId) {
+  if (!hasFirebaseAuth() || !conversationId) {
     onUpdate([]);
     return () => {};
   }
@@ -1166,7 +1267,7 @@ export function subscribeDirectMessagesByConversation(
  * Save single direct message to Firestore
  */
 export async function saveDirectMessageToFirestore(msg: DirectMessage): Promise<void> {
-  if (!msg || !msg.id || isDemoDirectMessage(msg)) return;
+  if (!hasFirebaseAuth() || !msg || !msg.id || isDemoDirectMessage(msg)) return;
   try {
     await setDoc(doc(db, DIRECT_MESSAGES_COL, msg.id), sanitizeForFirestore(msg), { merge: true });
   } catch (err) {
@@ -1178,6 +1279,7 @@ export async function saveDirectMessageToFirestore(msg: DirectMessage): Promise<
  * Subscribe to Verification Fee from Firestore
  */
 export function subscribeVerificationFee(onUpdate: (fee: number) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     doc(db, SETTINGS_COL, VERIFICATION_SETTINGS_DOC),
     (docSnap) => {
@@ -1198,7 +1300,7 @@ export function subscribeVerificationFee(onUpdate: (fee: number) => void) {
  * Save Verification Fee to Firestore
  */
 export async function saveVerificationFeeToFirestore(fee: number): Promise<void> {
-  if (typeof fee !== 'number' || isNaN(fee)) return;
+  if (!isFirebaseAdmin() || typeof fee !== 'number' || isNaN(fee)) return;
   try {
     await setDoc(
       doc(db, SETTINGS_COL, VERIFICATION_SETTINGS_DOC),
@@ -1214,6 +1316,7 @@ export async function saveVerificationFeeToFirestore(fee: number): Promise<void>
  * Subscribe to all direct messages
  */
 export function subscribeAllDirectMessages(onUpdate: (messages: DirectMessage[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     collection(db, DIRECT_MESSAGES_COL),
     (snapshot) => {
@@ -1236,6 +1339,7 @@ export function subscribeAllDirectMessages(onUpdate: (messages: DirectMessage[])
  * Subscribe to Help Desk Inquiries & Appeals from Firestore
  */
 export function subscribeHelpDeskInquiries(onUpdate: (inquiries: HelpDeskInquiry[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     collection(db, HELPDESK_COL),
     (snapshot) => {
@@ -1260,7 +1364,7 @@ export function subscribeHelpDeskInquiries(onUpdate: (inquiries: HelpDeskInquiry
  * Save Help Desk inquiry or appeal to Firestore
  */
 export async function saveHelpDeskInquiryToFirestore(inquiry: HelpDeskInquiry): Promise<void> {
-  if (!inquiry || !inquiry.id) return;
+  if (!hasFirebaseAuth() || !inquiry || !inquiry.id) return;
   try {
     await setDoc(doc(db, HELPDESK_COL, inquiry.id), sanitizeForFirestore(inquiry), { merge: true });
   } catch (err) {
@@ -1272,7 +1376,7 @@ export async function saveHelpDeskInquiryToFirestore(inquiry: HelpDeskInquiry): 
  * Update Help Desk inquiry status in Firestore
  */
 export async function updateHelpDeskInquiryStatus(inquiryId: string, status: 'PENDING' | 'RESOLVED' | 'UNDER_REVIEW', adminNotes?: string): Promise<void> {
-  if (!inquiryId) return;
+  if (!isFirebaseAdmin() || !inquiryId) return;
   try {
     await setDoc(
       doc(db, HELPDESK_COL, inquiryId),
@@ -1292,6 +1396,7 @@ export async function updateHelpDeskInquiryStatus(inquiryId: string, status: 'PE
  * Subscribe to all follow relationships in real-time
  */
 export function subscribeFollows(onUpdate: (follows: FollowRecord[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   return onSnapshot(
     collection(db, FOLLOWS_COL),
     (snapshot) => {
@@ -1320,7 +1425,7 @@ export function subscribeFollows(onUpdate: (follows: FollowRecord[]) => void) {
  * Save single follow relationship to Firestore
  */
 export async function saveFollowToFirestore(follow: FollowRecord): Promise<void> {
-  if (!follow || !follow.id || !follow.followerNickname || !follow.followingNickname) return;
+  if (!hasFirebaseAuth() || !follow || !follow.id || !follow.followerNickname || !follow.followingNickname) return;
   if (isDemoNickname(follow.followerNickname) || isDemoNickname(follow.followingNickname)) return;
   try {
     await setDoc(doc(db, FOLLOWS_COL, follow.id), sanitizeForFirestore(follow), { merge: true });
@@ -1333,7 +1438,7 @@ export async function saveFollowToFirestore(follow: FollowRecord): Promise<void>
  * Delete a follow relationship from Firestore
  */
 export async function deleteFollowFromFirestore(docId: string): Promise<void> {
-  if (!docId) return;
+  if (!hasFirebaseAuth() || !docId) return;
   try {
     await deleteDoc(doc(db, FOLLOWS_COL, docId));
   } catch (err) {
@@ -1345,6 +1450,7 @@ export async function deleteFollowFromFirestore(docId: string): Promise<void> {
  * Subscribe to all chat groups from Firestore in real-time
  */
 export function subscribeChatGroups(onUpdate: (groups: ChatGroup[]) => void) {
+  if (!hasFirebaseAuth()) return () => {};
   try {
     return onSnapshot(
       collection(db, CHAT_GROUPS_COL),
@@ -1372,7 +1478,7 @@ export function subscribeChatGroups(onUpdate: (groups: ChatGroup[]) => void) {
  * Save single chat group to Firestore
  */
 export async function saveChatGroupToFirestore(group: ChatGroup): Promise<void> {
-  if (!group || !group.id) return;
+  if (!hasFirebaseAuth() || !group || !group.id) return;
   try {
     await setDoc(doc(db, CHAT_GROUPS_COL, group.id), sanitizeForFirestore(group), { merge: true });
   } catch (err) {
@@ -1384,7 +1490,7 @@ export async function saveChatGroupToFirestore(group: ChatGroup): Promise<void> 
  * Delete chat group from Firestore
  */
 export async function deleteChatGroupFromFirestore(groupId: string): Promise<void> {
-  if (!groupId) return;
+  if (!hasFirebaseAuth() || !groupId) return;
   try {
     await deleteDoc(doc(db, CHAT_GROUPS_COL, groupId));
   } catch (err) {
