@@ -2,8 +2,10 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Post, Report, VerificationRequest, MarketplaceItem, UserProfile, BadgeType, CampusNotification } from '../types';
 import { getStoredUsers, saveStoredUsers, isGuestAccount, isModulaAccount, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, updateUserBadgeAndVerification } from '../utils/userDbUtils';
 import { pushServerDbSync, fetchServerDb, mergeUsers } from '../utils/apiSync';
-import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore } from '../lib/firestoreSync';
-import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2 } from 'lucide-react';
+import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore, syncAllFromFirestoreToLocalAndServer, type FirestoreSyncSummary } from '../lib/firestoreSync';
+import { auth, signInAdminWithGoogle, sendAdminSignInEmailLink, formatAdminEmailLinkError, firebaseSignOut, isFirebaseAdminUser, FIREBASE_ADMIN_EMAIL } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2, Cloud, LogOut } from 'lucide-react';
 import { VerificationBadge } from '../components/VerificationBadge';
 import { getUserBadgeInfo } from '../utils/verificationUtils';
 import { FUHSI_DEPARTMENTS } from '../components/AuthModal';
@@ -157,6 +159,95 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       window.removeEventListener('fuhsi_verification_fee_updated', handleFeeEvent);
     };
   }, []);
+
+  // Admin Google / Firebase Auth Cloud Sync state
+  const [fbAdminEmail, setFbAdminEmail] = useState<string | null>(() =>
+    isFirebaseAdminUser(auth.currentUser) ? auth.currentUser?.email || null : null
+  );
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setFbAdminEmail(isFirebaseAdminUser(fbUser) ? fbUser?.email || null : null);
+    });
+    return () => unsub();
+  }, []);
+
+  const runFirestoreSync = async () => {
+    setIsCloudSyncing(true);
+    setCloudSyncStatus(null);
+    try {
+      const summary: FirestoreSyncSummary = await syncAllFromFirestoreToLocalAndServer();
+      refreshUsersList();
+      const parts = [
+        `${summary.totalUsers} account${summary.totalUsers === 1 ? '' : 's'} total`,
+        summary.newUsersAdded > 0 ? `+${summary.newUsersAdded} new` : '0 new',
+        `${summary.totalPosts} post${summary.totalPosts === 1 ? '' : 's'}`,
+        `${summary.totalComments} comment${summary.totalComments === 1 ? '' : 's'}`,
+      ];
+      setCloudSyncStatus({
+        type: 'success',
+        message: `Synced from Firestore: ${parts.join(', ')}.`,
+      });
+    } catch (err: any) {
+      setCloudSyncStatus({
+        type: 'error',
+        message: err?.message || 'Unable to sync from Firestore. Please try again.',
+      });
+    } finally {
+      setIsCloudSyncing(false);
+    }
+  };
+
+  const handleConnectGoogleAdmin = async () => {
+    setIsCloudSyncing(true);
+    setCloudSyncStatus(null);
+    try {
+      const fbUser = await signInAdminWithGoogle();
+      setFbAdminEmail(fbUser.email || FIREBASE_ADMIN_EMAIL);
+      await runFirestoreSync();
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setCloudSyncStatus({ type: 'error', message: 'Google sign-in was cancelled.' });
+      } else if (code === 'auth/popup-blocked') {
+        setCloudSyncStatus({ type: 'error', message: 'Popup blocked by browser. Allow popups and try again.' });
+      } else {
+        setCloudSyncStatus({ type: 'error', message: err?.message || 'Google sign-in failed.' });
+      }
+      setIsCloudSyncing(false);
+    }
+  };
+
+  const handleDisconnectGoogleAdmin = async () => {
+    try {
+      await firebaseSignOut();
+      setFbAdminEmail(null);
+      setCloudSyncStatus({ type: 'success', message: 'Disconnected Google admin session.' });
+    } catch {
+      setCloudSyncStatus({ type: 'error', message: 'Could not disconnect right now.' });
+    }
+  };
+
+  const handleSendAdminEmailLink = async () => {
+    setIsCloudSyncing(true);
+    setCloudSyncStatus(null);
+    try {
+      const sentTo = await sendAdminSignInEmailLink(FIREBASE_ADMIN_EMAIL);
+      setCloudSyncStatus({
+        type: 'success',
+        message: `Sign-in link sent to ${sentTo}. Open it from your email to connect Firestore.`,
+      });
+    } catch (err: any) {
+      setCloudSyncStatus({
+        type: 'error',
+        message: formatAdminEmailLinkError(err),
+      });
+    } finally {
+      setIsCloudSyncing(false);
+    }
+  };
 
   // Per-request color badge & title assignment state
   const [selectedReqColors, setSelectedReqColors] = useState<Record<string, BadgeType>>({});
@@ -738,6 +829,106 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
             </p>
           </div>
         </div>
+      </div>
+
+      {/* ADMIN GOOGLE / FIREBASE CLOUD SYNC BAR */}
+      <div className="bg-white rounded-2xl p-3.5 sm:p-4 border border-slate-200 shadow-sm space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+              fbAdminEmail
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                : 'bg-slate-100 border-slate-200 text-slate-500'
+            }`}>
+              <Cloud size={18} />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-xs font-extrabold text-slate-900">
+                Firestore Cloud Database Sync
+              </h2>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                {fbAdminEmail
+                  ? `Connected as ${fbAdminEmail}. Pull newer accounts, posts, and comments stored in Firestore.`
+                  : `Sign in with ${FIREBASE_ADMIN_EMAIL} via Google to securely pull newer accounts from Firestore.`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {fbAdminEmail ? (
+              <>
+                <button
+                  type="button"
+                  onClick={runFirestoreSync}
+                  disabled={isCloudSyncing}
+                  className="px-3 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+                >
+                  {isCloudSyncing ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <RefreshCw size={14} />
+                  )}
+                  <span>{isCloudSyncing ? 'Syncing...' : 'Sync from Firestore'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisconnectGoogleAdmin}
+                  disabled={isCloudSyncing}
+                  className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Disconnect Google Admin"
+                >
+                  <LogOut size={13} />
+                  <span>Disconnect</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleConnectGoogleAdmin}
+                  disabled={isCloudSyncing}
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-60 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors shadow-xs"
+                >
+                  {isCloudSyncing ? (
+                    <Loader2 size={14} className="animate-spin text-teal-700" />
+                  ) : (
+                    <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
+                    </svg>
+                  )}
+                  <span>{isCloudSyncing ? 'Connecting...' : 'Connect Google Admin'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendAdminEmailLink}
+                  disabled={isCloudSyncing}
+                  className="px-3 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 disabled:opacity-60 text-teal-800 border border-teal-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Mail size={13} />
+                  <span>Email Link</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {cloudSyncStatus && (
+          <div className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 border ${
+            cloudSyncStatus.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}>
+            {cloudSyncStatus.type === 'success' ? (
+              <CheckCircle2 size={14} className="shrink-0" />
+            ) : (
+              <AlertCircle size={14} className="shrink-0" />
+            )}
+            <span>{cloudSyncStatus.message}</span>
+          </div>
+        )}
       </div>
 
       {/* ADMIN TASKS ACTION RADAR & CENTRAL ACTIVITY OVERVIEW */}

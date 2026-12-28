@@ -11,11 +11,21 @@ import {
   where,
   runTransaction
 } from 'firebase/firestore';
-import { db, auth } from './firebase';
+import { db, auth, isFirebaseAdminUser, FIREBASE_ADMIN_EMAIL } from './firebase';
 import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, DirectMessage, HelpDeskInquiry, FollowRecord, ChatGroup } from '../types';
 import { isDemoUser, isDemoPost, isDemoNickname, isDemoComment, isDemoVerificationRequest, isDemoMarketplaceItem, isDemoDirectMessage } from '../utils/postGenerator';
-import { isModulaAccount, sanitizeModulaProfile } from '../utils/userDbUtils';
-import { mergeUsers, isPostDeletedLocally, isCommentDeletedLocally } from '../utils/apiSync';
+import { isModulaAccount, sanitizeModulaProfile, syncDeletedTombstones, isUserPermanentlyDeleted } from '../utils/userDbUtils';
+import {
+  mergeUsers,
+  mergePosts,
+  mergeComments,
+  mergeMarketplaceItems,
+  mergeVerificationRequests,
+  mergeFollows,
+  pushServerDbSync,
+  isPostDeletedLocally,
+  isCommentDeletedLocally,
+} from '../utils/apiSync';
 
 enum OperationType {
   CREATE = 'create',
@@ -43,18 +53,14 @@ interface FirestoreErrorInfo {
   };
 }
 
-const FIREBASE_ADMIN_EMAIL = 'adepojufatih33@gmail.com';
+export { FIREBASE_ADMIN_EMAIL };
 
 function hasFirebaseAuth(): boolean {
   return Boolean(auth?.currentUser);
 }
 
 function isFirebaseAdmin(): boolean {
-  return Boolean(
-    auth?.currentUser &&
-      auth.currentUser.emailVerified &&
-      auth.currentUser.email === FIREBASE_ADMIN_EMAIL
-  );
+  return isFirebaseAdminUser(auth?.currentUser);
 }
 
 function isPermissionDeniedError(err: any): boolean {
@@ -1498,8 +1504,212 @@ export async function deleteChatGroupFromFirestore(groupId: string): Promise<voi
   }
 }
 
+export interface FirestoreSyncSummary {
+  totalUsers: number;
+  newUsersAdded: number;
+  totalPosts: number;
+  totalComments: number;
+  totalMarketplace: number;
+  totalVerifications: number;
+  totalFollows: number;
+  syncedAt: string;
+}
 
+/**
+ * Safely pull records from Firestore (read-only against Firestore) while authenticated
+ * as the verified admin, merge them with localStorage & central server DB, and emit UI refresh events.
+ */
+export async function syncAllFromFirestoreToLocalAndServer(): Promise<FirestoreSyncSummary> {
+  if (!isFirebaseAdmin()) {
+    throw new Error(`Please sign in with the authorized admin Google account (${FIREBASE_ADMIN_EMAIL}) first.`);
+  }
 
+  const [usersSnap, deletedSnap, postsSnap, commentsSnap, mpSnap, verifSnap, followsSnap] = await Promise.all([
+    getDocs(collection(db, USERS_COL)),
+    getDocs(collection(db, DELETED_USERS_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, DELETED_USERS_COL);
+      return null;
+    }),
+    getDocs(collection(db, POSTS_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, POSTS_COL);
+      return null;
+    }),
+    getDocs(collection(db, COMMENTS_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, COMMENTS_COL);
+      return null;
+    }),
+    getDocs(collection(db, MARKETPLACE_APPROVED_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, MARKETPLACE_APPROVED_COL);
+      return null;
+    }),
+    getDocs(collection(db, VERIFICATIONS_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, VERIFICATIONS_COL);
+      return null;
+    }),
+    getDocs(collection(db, FOLLOWS_COL)).catch((err) => {
+      logFirestoreError(err, OperationType.LIST, FOLLOWS_COL);
+      return null;
+    }),
+  ]);
 
+  // 1. Collect deleted tombstones from Firestore
+  const delIds: string[] = [];
+  const delNicks: string[] = [];
+  const delIdSet = new Set<string>();
+  const delNickSet = new Set<string>();
+  if (deletedSnap) {
+    deletedSnap.forEach((docSnap) => {
+      const data = docSnap.data();
+      if (!data) return;
+      if (data.userId) {
+        const cleanId = String(data.userId).trim();
+        delIds.push(cleanId);
+        delIdSet.add(cleanId);
+      } else if (docSnap.id && docSnap.id.startsWith('usr_')) {
+        delIds.push(docSnap.id);
+        delIdSet.add(docSnap.id);
+      }
+      if (data.nickname) {
+        const cleanNick = String(data.nickname).toLowerCase().replace(/^@/, '').trim();
+        delNicks.push(cleanNick);
+        delNickSet.add(cleanNick);
+      }
+    });
+  }
+  if (delIds.length > 0 || delNicks.length > 0) {
+    syncDeletedTombstones(delIds, delNicks);
+  }
 
+  // 2. Collect users
+  const fsUsers: UserProfile[] = [];
+  usersSnap.forEach((docSnap) => {
+    const raw = docSnap.data() as UserProfile;
+    if (!raw || (!raw.id && !raw.nickname)) return;
+    if (isDemoUser(raw) || isDemoNickname(raw.nickname)) return;
+    const uId = String(raw.id || docSnap.id).trim();
+    const uNick = String(raw.nickname || '').toLowerCase().replace(/^@/, '').trim();
+    if (uId !== 'usr_admin_modula' && uNick !== 'modula' && (delIdSet.has(uId) || delNickSet.has(uNick))) {
+      return;
+    }
+    const normalized: UserProfile = { ...raw, id: uId };
+    fsUsers.push(isModulaAccount(normalized) ? sanitizeModulaProfile(normalized) : normalized);
+  });
 
+  // 3. Collect posts
+  const fsPosts: Post[] = [];
+  if (postsSnap) {
+    postsSnap.forEach((docSnap) => {
+      const raw = docSnap.data() as Post;
+      if (!raw) return;
+      const pId = String(raw.id || docSnap.id);
+      if (isDemoPost(raw) || isPostDeletedLocally(pId)) return;
+      fsPosts.push({ ...raw, id: pId });
+    });
+  }
+
+  // 4. Collect comments
+  const fsComments: Comment[] = [];
+  if (commentsSnap) {
+    commentsSnap.forEach((docSnap) => {
+      const raw = docSnap.data() as Comment;
+      if (!raw) return;
+      const cId = String(raw.id || docSnap.id);
+      if (isDemoComment(raw) || isCommentDeletedLocally(cId) || isPostDeletedLocally(raw.postId)) return;
+      fsComments.push({ ...raw, id: cId });
+    });
+  }
+
+  // 5. Collect marketplace items
+  const fsMarketplace: MarketplaceItem[] = [];
+  if (mpSnap) {
+    mpSnap.forEach((docSnap) => {
+      const raw = docSnap.data() as MarketplaceItem;
+      if (!raw || isDemoMarketplaceItem(raw)) return;
+      fsMarketplace.push({ ...raw, id: raw.id || docSnap.id });
+    });
+  }
+
+  // 6. Collect verification requests
+  const fsVerifs: VerificationRequest[] = [];
+  if (verifSnap) {
+    verifSnap.forEach((docSnap) => {
+      const raw = docSnap.data() as VerificationRequest;
+      if (!raw || isDemoVerificationRequest(raw)) return;
+      fsVerifs.push({ ...raw, id: raw.id || docSnap.id });
+    });
+  }
+
+  // 7. Collect follows
+  const fsFollows: FollowRecord[] = [];
+  if (followsSnap) {
+    followsSnap.forEach((docSnap) => {
+      const raw = docSnap.data() as FollowRecord;
+      if (!raw || !raw.followerNickname || !raw.followingNickname) return;
+      fsFollows.push({ ...raw, id: raw.id || docSnap.id });
+    });
+  }
+
+  // Merge cleanly into localStorage so no existing non-deleted snapshot record is lost
+  const readLocal = <T>(key: string): T[] => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const localUsers = readLocal<UserProfile>('fuhsi_users_db');
+  const existingUserIds = new Set(localUsers.map((u) => String(u.id || '').trim()).filter(Boolean));
+  const mergedUsers = mergeUsers(localUsers, fsUsers).filter((u) => !isUserPermanentlyDeleted(u));
+  const newUsersAdded = mergedUsers.filter((u) => u.id && !existingUserIds.has(String(u.id).trim())).length;
+
+  const mergedPosts = mergePosts(readLocal<Post>('fuhsi_posts_db'), fsPosts);
+  const mergedComments = mergeComments(readLocal<Comment>('fuhsi_comments_db'), fsComments);
+  const mergedMarketplace = mergeMarketplaceItems(readLocal<MarketplaceItem>('fuhsi_marketplace_approved_db'), fsMarketplace);
+  const mergedVerifs = mergeVerificationRequests(readLocal<VerificationRequest>('fuhsi_verifications_db'), fsVerifs);
+  const mergedFollows = mergeFollows(readLocal<FollowRecord>('fuhsi_user_follows_v1'), fsFollows);
+
+  try {
+    localStorage.setItem('fuhsi_users_db', JSON.stringify(mergedUsers));
+    if (mergedPosts.length > 0) localStorage.setItem('fuhsi_posts_db', JSON.stringify(mergedPosts));
+    if (mergedComments.length > 0) localStorage.setItem('fuhsi_comments_db', JSON.stringify(mergedComments));
+    if (mergedMarketplace.length > 0) localStorage.setItem('fuhsi_marketplace_approved_db', JSON.stringify(mergedMarketplace));
+    if (mergedVerifs.length > 0) localStorage.setItem('fuhsi_verifications_db', JSON.stringify(mergedVerifs));
+    if (mergedFollows.length > 0) localStorage.setItem('fuhsi_user_follows_v1', JSON.stringify(mergedFollows));
+  } catch (err) {
+    console.warn('Local cache quota warning during Firestore sync:', err);
+  }
+
+  // Persist merged records back to the central server DB so they survive reloads and devices
+  await pushServerDbSync({
+    users: mergedUsers,
+    posts: mergedPosts,
+    comments: mergedComments,
+    marketplaceItems: mergedMarketplace,
+    verificationRequests: mergedVerifs,
+    follows: mergedFollows,
+    deletedUserIds: delIds,
+    deletedUserNicknames: delNicks,
+  } as any).catch((err) => console.warn('Server DB sync warning after Firestore pull:', err));
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+    window.dispatchEvent(new CustomEvent('fuhsi_posts_updated'));
+    window.dispatchEvent(new CustomEvent('fuhsi_comments_updated'));
+    window.dispatchEvent(new CustomEvent('fuhsi_marketplace_updated'));
+  }
+
+  return {
+    totalUsers: mergedUsers.length,
+    newUsersAdded,
+    totalPosts: mergedPosts.length,
+    totalComments: mergedComments.length,
+    totalMarketplace: mergedMarketplace.length,
+    totalVerifications: mergedVerifs.length,
+    totalFollows: mergedFollows.length,
+    syncedAt: new Date().toISOString(),
+  };
+}
