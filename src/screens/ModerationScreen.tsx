@@ -2,16 +2,16 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Post, Report, VerificationRequest, MarketplaceItem, UserProfile, BadgeType, CampusNotification } from '../types';
 import { getStoredUsers, saveStoredUsers, isGuestAccount, isModulaAccount, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, updateUserBadgeAndVerification } from '../utils/userDbUtils';
 import { pushServerDbSync, fetchServerDb, mergeUsers } from '../utils/apiSync';
-import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore, adminRecoverAllFromFirestore } from '../lib/firestoreSync';
-import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2, Megaphone } from 'lucide-react';
+import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore } from '../lib/firestoreSync';
+import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2 } from 'lucide-react';
 import { VerificationBadge } from '../components/VerificationBadge';
 import { getUserBadgeInfo } from '../utils/verificationUtils';
 import { FUHSI_DEPARTMENTS } from '../components/AuthModal';
 import { AdminTradeDesk } from '../components/AdminTradeDesk';
 import { AdminChatReportsDesk } from '../components/AdminChatReportsDesk';
-import { sendUserNotification, sendBroadcastNotification, normalizeNickname } from '../utils/messagingUtils';
+import { INITIAL_VERIFICATION_CANDIDATES, INITIAL_USER_PROFILE } from '../data/initialData';
+import { sendUserNotification, normalizeNickname, formatMessageTime } from '../utils/messagingUtils';
 import { useAdminPendingCounts } from '../utils/adminAlertUtils';
-import { authFetch } from '../utils/authSession';
 
 interface ModerationScreenProps {
   userProfile?: UserProfile | null;
@@ -88,7 +88,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_VERIFICATION_CANDIDATES || [];
   });
 
   useEffect(() => {
@@ -99,203 +99,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       console.error(e);
     }
   }, [verifCandidates]);
-
-  // Security Audit & Session Control Console state
-  const [auditLogsList, setAuditLogsList] = useState<Array<{
-    id?: string;
-    timestamp: string;
-    event: string;
-    actorId?: string;
-    actorNickname?: string;
-    ip?: string;
-    status: string;
-    details: string;
-  }>>([]);
-  const [activeSessionsList, setActiveSessionsList] = useState<Array<{
-    sessionIdPrefix: string;
-    userId: string;
-    isAdmin: boolean;
-    createdAt: string;
-    expiresAt: string;
-    ip?: string;
-    userAgent?: string;
-  }>>([]);
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [auditError, setAuditError] = useState<string | null>(null);
-  const [currentAdminPassword, setCurrentAdminPassword] = useState('');
-  const [newAdminPassword, setNewAdminPassword] = useState('');
-  const [confirmNewAdminPassword, setConfirmNewAdminPassword] = useState('');
-  const [securityActionStatus, setSecurityActionStatus] = useState<string | null>(null);
-  const [securityActionError, setSecurityActionError] = useState<string | null>(null);
-  const [isRotatingPassword, setIsRotatingPassword] = useState(false);
-
-  const loadSecurityAuditLogs = async () => {
-    setAuditLoading(true);
-    setAuditError(null);
-    try {
-      const res = await authFetch('/api/admin/audit-logs');
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success) {
-        setAuditError(data?.error || 'Could not load server audit logs.');
-        return;
-      }
-      setAuditLogsList(Array.isArray(data.logs) ? data.logs : []);
-      setActiveSessionsList(Array.isArray(data.activeSessions) ? data.activeSessions : []);
-    } catch {
-      setAuditError('Network error while contacting backend audit endpoint.');
-    } finally {
-      setAuditLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void loadSecurityAuditLogs();
-  }, []);
-
-  const handleRotateAdminPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSecurityActionError(null);
-    setSecurityActionStatus(null);
-    if (!currentAdminPassword || newAdminPassword.trim().length < 10) {
-      setSecurityActionError('Enter current password and a new password of at least 10 characters.');
-      return;
-    }
-    if (newAdminPassword !== confirmNewAdminPassword) {
-      setSecurityActionError('New passwords do not match.');
-      return;
-    }
-    setIsRotatingPassword(true);
-    try {
-      const res = await authFetch('/api/admin/rotate-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          currentPassword: currentAdminPassword,
-          newPassword: newAdminPassword.trim(),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success) {
-        setSecurityActionError(data?.error || 'Failed to rotate password.');
-        return;
-      }
-      setCurrentAdminPassword('');
-      setNewAdminPassword('');
-      setConfirmNewAdminPassword('');
-      setSecurityActionStatus('Admin password rotated and all existing Admin sessions revoked. Please sign in again.');
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent('fuhsi_session_expired'));
-      }, 900);
-    } catch {
-      setSecurityActionError('Network error rotating Admin password.');
-    } finally {
-      setIsRotatingPassword(false);
-    }
-  };
-
-  const handleRevokeAllAdminSessions = async () => {
-    setSecurityActionError(null);
-    setSecurityActionStatus(null);
-    try {
-      const res = await authFetch('/api/auth/logout-all', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success) {
-        setSecurityActionError(data?.error || 'Could not revoke sessions.');
-        return;
-      }
-      setSecurityActionStatus(`Revoked ${data.revokedCount || 1} active session(s). Signing out...`);
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent('fuhsi_session_expired'));
-      }, 700);
-    } catch {
-      setSecurityActionError('Network error revoking active sessions.');
-    }
-  };
-
-  const [isRecoveringCloud, setIsRecoveringCloud] = useState(false);
-  const [cloudRecoverySummary, setCloudRecoverySummary] = useState<string | null>(null);
-  const [adminTempPassword, setAdminTempPassword] = useState('');
-  const [isResettingStudentPass, setIsResettingStudentPass] = useState(false);
-  const [studentPassResetMsg, setStudentPassResetMsg] = useState<string | null>(null);
-
-  const handleRestoreFromFirestoreCloud = async () => {
-    setSecurityActionError(null);
-    setSecurityActionStatus(null);
-    setCloudRecoverySummary(null);
-    setIsRecoveringCloud(true);
-    try {
-      const recovered = await adminRecoverAllFromFirestore();
-      await pushServerDbSync({
-        users: recovered.users,
-        posts: recovered.posts,
-        comments: recovered.comments,
-        follows: recovered.follows,
-        verificationRequests: recovered.verificationRequests,
-        marketplaceItems: recovered.marketplaceItems,
-        pendingMarketplaceItems: recovered.pendingMarketplaceItems,
-        reports: recovered.reports,
-        verifCandidates: recovered.verifCandidates,
-        helpDeskInquiries: recovered.helpDeskInquiries,
-        notifications: recovered.notifications,
-      });
-
-      const refreshed = await fetchServerDb();
-      if (refreshed?.users) {
-        saveStoredUsers(refreshed.users);
-        setAllUsersList(refreshed.users);
-      }
-      if (refreshed?.posts) {
-        try { localStorage.setItem('fuhsi_posts_db', JSON.stringify(refreshed.posts)); } catch {}
-      }
-      if (refreshed?.comments) {
-        try { localStorage.setItem('fuhsi_comments_db', JSON.stringify(refreshed.comments)); } catch {}
-      }
-      window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
-      void loadSecurityAuditLogs();
-
-      const summary = `Cloud recovery via ${recovered.adminEmail || 'Firebase Admin'} complete: ${recovered.users.length} account(s), ${recovered.posts.length} post(s), ${recovered.comments.length} comment(s), ${recovered.marketplaceItems.length} marketplace item(s), and ${recovered.verificationRequests.length} verification request(s) synced.`;
-      setCloudRecoverySummary(summary);
-      setSecurityActionStatus(summary);
-    } catch (err: any) {
-      const msg = String(err?.message || err || 'Could not restore from Firestore.');
-      setSecurityActionError(
-        msg.includes('permission') || msg.includes('Missing or insufficient')
-          ? 'Permission denied by Firestore rules. Please sign in with your Firebase Admin Google account (adepojufatih33@gmail.com).'
-          : msg
-      );
-    } finally {
-      setIsRecoveringCloud(false);
-    }
-  };
-
-  const handleAdminResetStudentPassword = async (student: UserProfile) => {
-    setStudentPassResetMsg(null);
-    const trimmed = adminTempPassword.trim();
-    if (trimmed.length < 4) {
-      setStudentPassResetMsg('Enter at least 4 characters for the temporary password.');
-      return;
-    }
-    setIsResettingStudentPass(true);
-    try {
-      const res = await authFetch(`/api/admin/users/${encodeURIComponent(student.id)}/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ newPassword: trimmed }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success) {
-        setStudentPassResetMsg(data?.error || 'Failed to reset student password.');
-        return;
-      }
-      setAdminTempPassword('');
-      setStudentPassResetMsg(`Password updated for ${student.nickname}. They can now log in immediately.`);
-      void loadSecurityAuditLogs();
-    } catch {
-      setStudentPassResetMsg('Network error resetting student password.');
-    } finally {
-      setIsResettingStudentPass(false);
-    }
-  };
 
   // Identity Lookup State
   const [lookupQuery, setLookupQuery] = useState('');
@@ -387,8 +190,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       (bInfo.badgeType && bInfo.badgeType !== 'NONE' ? bInfo.badgeType : (u.badgeType && u.badgeType !== 'NONE' ? u.badgeType : 'BLUE')) as BadgeType
     );
     setStudentBadgeTitle(bInfo.badgeTitle || u.badgeTitle || '');
-    setAdminTempPassword('');
-    setStudentPassResetMsg(null);
   };
 
   const handleUpdateStudentAcademicData = (student: UserProfile, targetLevel?: string, targetDept?: string) => {
@@ -415,8 +216,8 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
 
     if (updatedStudent) {
       saveStoredUsers(updatedList);
-      saveUserToFirestore(updatedStudent).catch((err) => console.warn('Firestore student update notice:', err));
-      pushServerDbSync({ users: [updatedStudent] } as any).catch((err) => console.warn('Server student update notice:', err));
+      saveUserToFirestore(updatedStudent).catch(console.error);
+      pushServerDbSync({ users: [updatedStudent] } as any).catch(console.error);
 
       // If updating currently logged in user
       const activeRaw = localStorage.getItem('fuhsi_active_user');
@@ -468,8 +269,8 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
 
     if (promotedCount > 0) {
       saveStoredUsers(updatedList);
-      saveUsersBatchToFirestore(updatedList).catch((err) => console.warn('Firestore bulk promote notice:', err));
-      pushServerDbSync({ users: updatedList } as any).catch((err) => console.warn('Server bulk promote notice:', err));
+      saveUsersBatchToFirestore(updatedList).catch(console.error);
+      pushServerDbSync({ users: updatedList } as any).catch(console.error);
 
       // Reconcile active user if student
       const activeRaw = localStorage.getItem('fuhsi_active_user');
@@ -561,58 +362,12 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
     reports
   );
 
-  // Direct Official Updates / Broadcast Notifications State (strictly Notifications, not Chat)
+  // Direct Official Updates / Messages State (strictly Notifications, not Chat)
   const [queryModalUser, setQueryModalUser] = useState<{ nickname: string; realName?: string; email?: string } | null>(null);
   const [queryCategory, setQueryCategory] = useState('Official Notice');
   const [querySubject, setQuerySubject] = useState('');
   const [queryMessage, setQueryMessage] = useState('');
   const [queryToast, setQueryToast] = useState<string | null>(null);
-  const [broadcastAudience, setBroadcastAudience] = useState<'ALL' | 'SINGLE'>('ALL');
-  const [broadcastTargetNick, setBroadcastTargetNick] = useState('');
-  const [broadcastTitle, setBroadcastTitle] = useState('');
-  const [broadcastMessage, setBroadcastMessage] = useState('');
-
-  const handleDispatchOfficialBroadcast = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanTitle = broadcastTitle.trim() || 'Official Platform Update';
-    const cleanMsg = broadcastMessage.trim();
-    if (!cleanMsg) return;
-
-    const nowIso = new Date().toISOString();
-    if (broadcastAudience === 'ALL') {
-      const notif: CampusNotification = {
-        id: `official_all_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        type: 'OFFICIAL',
-        title: cleanTitle,
-        message: cleanMsg,
-        timestamp: nowIso,
-        isRead: false,
-      };
-      sendBroadcastNotification(notif);
-      setQueryToast('✓ Official broadcast notification sent to all students & members across devices!');
-    } else {
-      const cleanTarget = normalizeNickname(broadcastTargetNick);
-      if (!cleanTarget) {
-        setQueryToast('Please enter a valid @username to send a direct notification.');
-        return;
-      }
-      const notif: CampusNotification = {
-        id: `official_user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        type: 'ADMIN',
-        title: cleanTitle,
-        message: cleanMsg,
-        timestamp: nowIso,
-        isRead: false,
-      };
-      sendUserNotification(cleanTarget, notif);
-      setQueryToast(`✓ Official notification dispatched to @${cleanTarget} across devices!`);
-    }
-
-    setBroadcastTitle('');
-    setBroadcastMessage('');
-    if (broadcastAudience === 'SINGLE') setBroadcastTargetNick('');
-    setTimeout(() => setQueryToast(null), 4500);
-  };
 
   const handleOpenQueryModal = (nick: string, realName?: string, email?: string, defaultSubject?: string) => {
     setQueryModalUser({ nickname: nick, realName, email });
@@ -722,18 +477,36 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       saveStoredUsers(updatedList);
       setAllUsersList(updatedList);
 
-      // Send standard in-app notification: "Account Recovered" (Firestore + Server DB + local)
+      // Send standard in-app notification: "Account Recovered"
       const cleanNick = nick ? nick.toLowerCase().replace(/^@/, '') : '';
       if (cleanNick) {
-        const recoveryMsg: CampusNotification = {
+        const notifKey = `fuhsi_user_notifications_${cleanNick}`;
+        const recoveryMsg = {
           id: `appr_notif_${Date.now()}`,
           type: 'VERIFICATION',
           title: 'Account Recovered',
           message: 'Your account has been verified and approved. We are sorry for the inconvenience.',
-          timestamp: new Date().toISOString(),
+          timestamp: 'Just now',
           isRead: false,
         };
-        sendUserNotification(cleanNick, recoveryMsg);
+        let existingNotifs = [];
+        try {
+          const storedNotifs = localStorage.getItem(notifKey);
+          if (storedNotifs) existingNotifs = JSON.parse(storedNotifs);
+        } catch (e) {
+          console.error(e);
+        }
+        const updatedNotifs = [recoveryMsg, ...existingNotifs];
+        localStorage.setItem(notifKey, JSON.stringify(updatedNotifs));
+        pushServerDbSync({ notifications: { [cleanNick]: updatedNotifs } } as any).catch(() => {});
+
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('fuhsi_notification_received', {
+              detail: { targetNickname: cleanNick, notif: recoveryMsg },
+            })
+          );
+        }
       }
 
       // Update active user profile in localStorage if it matches
@@ -781,9 +554,9 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       setAllUsersList(updatedList);
 
       if (revokedUser) {
-        saveUserToFirestore(revokedUser).catch((err) => console.warn('Firestore user revoke notice:', err));
+        saveUserToFirestore(revokedUser).catch((err) => console.error(err));
       }
-      pushServerDbSync({ users: updatedList, replaceUsers: true } as any).catch((err) => console.warn('Server user revoke notice:', err));
+      pushServerDbSync({ users: updatedList, replaceUsers: true } as any).catch((err) => console.error(err));
 
       if (onRevokeVerification) {
         onRevokeVerification(nick || userId);
@@ -818,7 +591,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       const storedList = getStoredUsers();
       const userToDelete = storedList.find((u) => (userId && u.id === userId) || (nick && u.nickname?.toLowerCase() === nick.toLowerCase()));
 
-      if (userToDelete?.isAdmin || isModulaAccount(userToDelete)) {
+      if (userToDelete?.isAdmin || nick === '@modula') {
         alert('The platform administrator account cannot be deleted.');
         return;
       }
@@ -964,163 +737,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
               Admin Trade Desk, Student Verification Vault & Content Moderation Console
             </p>
           </div>
-        </div>
-      </div>
-
-      {/* ADMIN SECURITY, AUDIT LOGS & SESSION CONTROL */}
-      <div id="security-audit-desk" className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-              <Key className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="font-extrabold text-slate-900 text-sm">Admin Security, Session Revocation & Audit Logs</h2>
-              <p className="text-[11px] text-slate-500">
-                Server-verified sessions ({activeSessionsList.length} active) & tamper-logged RBAC security events.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadSecurityAuditLogs()}
-              disabled={auditLoading}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw size={12} className={auditLoading ? 'animate-spin' : ''} />
-              <span>Refresh Logs</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleRevokeAllAdminSessions()}
-              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-            >
-              <Lock size={12} />
-              <span>Revoke All Admin Sessions</span>
-            </button>
-          </div>
-        </div>
-
-        {allUsersList.filter((u) => !u.isAdmin && !isModulaAccount(u)).length === 0 && (
-          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs space-y-0.5">
-              <div className="font-extrabold text-amber-950">Existing Accounts Need Cloud Sync on This Server</div>
-              <p className="text-[11px] text-amber-900 leading-relaxed">
-                This server currently only has the Admin account. Click the button to sign in with Google Admin (<strong>adepojufatih33@gmail.com</strong>) and restore all existing Student and Guest accounts from Firebase Cloud.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleRestoreFromFirestoreCloud()}
-              disabled={isRecoveringCloud}
-              className="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-extrabold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs"
-            >
-              {isRecoveringCloud ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-              <span>{isRecoveringCloud ? 'Restoring...' : 'Restore Accounts Now'}</span>
-            </button>
-          </div>
-        )}
-
-        {securityActionStatus && (
-          <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold">
-            {securityActionStatus}
-          </div>
-        )}
-        {securityActionError && (
-          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
-            {securityActionError}
-          </div>
-        )}
-
-        <form onSubmit={handleRotateAdminPassword} className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
-          <input
-            type="password"
-            value={currentAdminPassword}
-            onChange={(e) => setCurrentAdminPassword(e.target.value)}
-            placeholder="Current Admin Password"
-            className="rounded-xl border border-slate-300 px-3 py-2 bg-white text-slate-900"
-            required
-          />
-          <input
-            type="password"
-            value={newAdminPassword}
-            onChange={(e) => setNewAdminPassword(e.target.value)}
-            placeholder="New Password (10+ chars)"
-            className="rounded-xl border border-slate-300 px-3 py-2 bg-white text-slate-900"
-            required
-          />
-          <input
-            type="password"
-            value={confirmNewAdminPassword}
-            onChange={(e) => setConfirmNewAdminPassword(e.target.value)}
-            placeholder="Confirm New Password"
-            className="rounded-xl border border-slate-300 px-3 py-2 bg-white text-slate-900"
-            required
-          />
-          <button
-            type="submit"
-            disabled={isRotatingPassword}
-            className="rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-extrabold px-3 py-2 cursor-pointer"
-          >
-            {isRotatingPassword ? 'Rotating...' : 'Rotate Password'}
-          </button>
-        </form>
-
-        <div className="p-3.5 rounded-xl bg-teal-50/80 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-xs space-y-0.5">
-            <div className="font-extrabold text-teal-950">Restore Accounts & Campus Data from Firebase Cloud</div>
-            <p className="text-[11px] text-teal-800 leading-relaxed">
-              Sign in with Google Admin (<strong>adepojufatih33@gmail.com</strong>) to recover accounts, posts, comments, and marketplace records stored in Firestore into the active server database.
-            </p>
-            {cloudRecoverySummary && (
-              <p className="text-[11px] font-bold text-emerald-800 pt-1">{cloudRecoverySummary}</p>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleRestoreFromFirestoreCloud()}
-            disabled={isRecoveringCloud}
-            className="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-extrabold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer shadow-xs"
-          >
-            {isRecoveringCloud ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-            <span>{isRecoveringCloud ? 'Restoring...' : 'Restore from Firebase Cloud'}</span>
-          </button>
-        </div>
-
-        {auditError && (
-          <div className="text-xs text-rose-700 font-semibold">{auditError}</div>
-        )}
-
-        <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl text-[11px]">
-          {auditLogsList.length === 0 ? (
-            <div className="p-4 text-center text-slate-400 italic">No security audit events loaded yet.</div>
-          ) : (
-            auditLogsList.slice(0, 40).map((entry, idx) => (
-              <div key={entry.id || `${entry.timestamp}_${idx}`} className="p-2.5 flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span
-                      className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
-                        entry.status === 'DENY' || entry.status === 'CRITICAL'
-                          ? 'bg-rose-100 text-rose-800'
-                          : 'bg-emerald-100 text-emerald-800'
-                      }`}
-                    >
-                      {entry.status}
-                    </span>
-                    <span className="font-mono font-bold text-slate-900">{entry.event}</span>
-                    {entry.actorNickname && (
-                      <span className="text-slate-600 font-semibold">{entry.actorNickname}</span>
-                    )}
-                    {entry.ip && <span className="text-slate-400 font-mono">{entry.ip}</span>}
-                  </div>
-                  <p className="text-slate-600 mt-0.5 break-words">{entry.details}</p>
-                </div>
-                <span className="text-slate-400 font-mono shrink-0">{entry.timestamp.slice(0, 19).replace('T', ' ')}</span>
-              </div>
-            ))
-          )}
         </div>
       </div>
 
@@ -1288,99 +904,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         </div>
       </div>
 
-      {/* OFFICIAL UPDATES & CAMPUS NOTIFICATIONS DESK */}
-      <div id="official-updates-desk" className="bg-white rounded-2xl p-4 sm:p-5 border border-teal-200 shadow-sm space-y-3">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-teal-100 text-teal-800 flex items-center justify-center shrink-0">
-              <Megaphone className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="font-extrabold text-slate-900 text-sm">Official Updates & Campus Notifications</h2>
-              <p className="text-[11px] text-slate-500">
-                Deliver real-time notifications across all student devices — either campus-wide or to a specific account.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <form onSubmit={handleDispatchOfficialBroadcast} className="space-y-3 text-xs">
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setBroadcastAudience('ALL')}
-              className={`px-3 py-1.5 rounded-xl font-bold border transition-all cursor-pointer ${
-                broadcastAudience === 'ALL'
-                  ? 'bg-teal-700 text-white border-teal-700 shadow-xs'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              All Students & Members
-            </button>
-            <button
-              type="button"
-              onClick={() => setBroadcastAudience('SINGLE')}
-              className={`px-3 py-1.5 rounded-xl font-bold border transition-all cursor-pointer ${
-                broadcastAudience === 'SINGLE'
-                  ? 'bg-teal-700 text-white border-teal-700 shadow-xs'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              Specific Student (@username)
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {broadcastAudience === 'SINGLE' && (
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Recipient Username</label>
-                <input
-                  type="text"
-                  value={broadcastTargetNick}
-                  onChange={(e) => setBroadcastTargetNick(e.target.value)}
-                  placeholder="e.g. @nurse_ada"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium"
-                  required
-                />
-              </div>
-            )}
-            <div className={broadcastAudience === 'ALL' ? 'sm:col-span-2' : ''}>
-              <label className="block font-bold text-slate-700 mb-1">Notification Title</label>
-              <input
-                type="text"
-                value={broadcastTitle}
-                onChange={(e) => setBroadcastTitle(e.target.value)}
-                placeholder="e.g. Important Campus Announcement"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block font-bold text-slate-700 mb-1">Notification Message</label>
-            <textarea
-              value={broadcastMessage}
-              onChange={(e) => setBroadcastMessage(e.target.value)}
-              placeholder="Write the official update or alert to push to students' Notification inbox..."
-              rows={3}
-              className="w-full rounded-xl border border-slate-300 p-3 text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 font-medium"
-              required
-            />
-          </div>
-
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={!broadcastMessage.trim() || (broadcastAudience === 'SINGLE' && !broadcastTargetNick.trim())}
-              className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-extrabold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
-            >
-              <Send size={13} />
-              <span>{broadcastAudience === 'ALL' ? 'Send Broadcast Notification' : 'Send Direct Notification'}</span>
-            </button>
-          </div>
-        </form>
-      </div>
-
       {/* PENDING & REGISTERED STUDENT ACCOUNT MANAGEMENT DESK */}
       <div id="student-accounts-desk" className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3">
         <div className="flex items-center justify-between border-b border-slate-100 pb-2 flex-wrap gap-2">
@@ -1408,7 +931,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              All ({allUsersList.filter((u) => !u.isAdmin && !isModulaAccount(u)).length})
+              All ({allUsersList.filter((u) => !u.isAdmin && u.nickname !== '@modula').length})
             </button>
             <button
               onClick={() => { setActiveUserTab('PENDING'); setStudentCurrentPage(1); }}
@@ -1418,7 +941,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Pending ({allUsersList.filter((u) => !u.isApproved && !u.isAdmin && !isModulaAccount(u)).length})
+              Pending ({allUsersList.filter((u) => !u.isApproved && !u.isAdmin && u.nickname !== '@modula').length})
             </button>
             <button
               onClick={() => { setActiveUserTab('APPROVED'); setStudentCurrentPage(1); }}
@@ -1428,7 +951,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Approved ({allUsersList.filter((u) => u.isApproved && !u.isAdmin && !isModulaAccount(u)).length})
+              Approved ({allUsersList.filter((u) => u.isApproved && !u.isAdmin && u.nickname !== '@modula').length})
             </button>
             <button
               type="button"
@@ -1472,7 +995,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         {(() => {
           const cleanSearch = studentSearchQuery.trim().toLowerCase().replace(/^@/, '');
           const filteredStudents = allUsersList.filter((u) => {
-            if (u.isAdmin || isModulaAccount(u)) return false;
+            if (u.isAdmin || u.nickname === '@modula') return false;
             if (activeUserTab === 'PENDING' && u.isApproved) return false;
             if (activeUserTab === 'APPROVED' && !u.isApproved) return false;
 
@@ -2725,37 +2248,6 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
                   </div>
                 </div>
               )}
-
-              {/* Admin Password Recovery Helper for Student/Guest Account */}
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                  <Key size={14} className="text-teal-700" />
-                  <span>Set / Reset Account Password (Admin)</span>
-                </div>
-                <p className="text-[11px] text-slate-600">
-                  If this student&apos;s account was restored from Firestore without a password hash or they forgot their password, assign a temporary password here.
-                </p>
-                <div className="flex flex-col sm:flex-row gap-2 text-xs">
-                  <input
-                    type="text"
-                    value={adminTempPassword}
-                    onChange={(e) => setAdminTempPassword(e.target.value)}
-                    placeholder="New temporary password (4+ chars)"
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 bg-white text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    disabled={isResettingStudentPass || adminTempPassword.trim().length < 4}
-                    onClick={() => void handleAdminResetStudentPassword(student)}
-                    className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-extrabold cursor-pointer shrink-0"
-                  >
-                    {isResettingStudentPass ? 'Saving...' : 'Set Password'}
-                  </button>
-                </div>
-                {studentPassResetMsg && (
-                  <div className="text-[11px] font-bold text-teal-800">{studentPassResetMsg}</div>
-                )}
-              </div>
 
               {/* Actions toolbar inside modal */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">

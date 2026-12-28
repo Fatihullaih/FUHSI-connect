@@ -1,9 +1,9 @@
 import { UserProfile, BadgeType, VerificationRequest } from '../types';
+import { INITIAL_USER_PROFILE } from '../data/initialData';
 import { pushServerDbSync, mergeUsers } from './apiSync';
-import { saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore, savePostToFirestore, saveCommentToFirestore, deleteUserFromFirestore, saveNotificationToFirestore } from '../lib/firestoreSync';
+import { saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore, savePostToFirestore, saveCommentToFirestore, deleteUserFromFirestore } from '../lib/firestoreSync';
 import { isDemoUser } from './postGenerator';
 import { getUserBadgeInfo, normalizeBadgeColor } from './verificationUtils';
-import { authFetch, stripSensitiveUserFields } from './authSession';
 
 export { getUserBadgeInfo };
 
@@ -79,7 +79,7 @@ export function isUserPermanentlyDeleted(userOrIdentifier?: Partial<UserProfile>
   }
 
   // Admin cannot be deleted
-  if (targetId === 'usr_admin_modula' || targetNick === 'modula' || targetNick === 'modular') return false;
+  if (targetId === 'usr_admin_modula' || targetNick === 'modula') return false;
 
   // 1. Check permanent internal account ID
   if (targetId && deletedList.some((entry) => entry.id && String(entry.id).trim() === targetId)) {
@@ -232,8 +232,8 @@ export function purgeAccountPermanently(options: PurgeAccountOptions): PurgedDat
   const cleanEmail = options.studentEmail ? options.studentEmail.trim().toLowerCase() : '';
   const cleanMatric = options.matricNumber ? options.matricNumber.trim().toUpperCase() : '';
 
-  if (targetUserId === 'usr_admin_modula' || cleanNick === 'modula' || cleanNick === 'modular') {
-    throw new Error('Platform administrator cannot be deleted.');
+  if (targetUserId === 'usr_admin_modula' || cleanNick === 'modula') {
+    throw new Error('Platform administrator (@modula) cannot be deleted.');
   }
 
   // 1. Mark permanently deleted in tombstone
@@ -541,7 +541,7 @@ export function purgeAccountPermanently(options: PurgeAccountOptions): PurgedDat
   } as any).catch((err) => console.error('Error syncing deletion to server:', err));
 
   try {
-    authFetch('/api/user/delete', {
+    fetch('/api/user/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -593,8 +593,8 @@ export async function purgeAccountPermanentlyAsync(options: PurgeAccountOptions)
   const cleanEmail = options.studentEmail ? options.studentEmail.trim().toLowerCase() : '';
   const cleanMatric = options.matricNumber ? options.matricNumber.trim().toUpperCase() : '';
 
-  if (targetUserId === 'usr_admin_modula' || cleanNick === 'modula' || cleanNick === 'modular') {
-    throw new Error('Platform administrator cannot be deleted.');
+  if (targetUserId === 'usr_admin_modula' || cleanNick === 'modula') {
+    throw new Error('Platform administrator (@modula) cannot be deleted.');
   }
 
   // 1. Run local cascade purge
@@ -607,7 +607,7 @@ export async function purgeAccountPermanentlyAsync(options: PurgeAccountOptions)
 
   // 3. Await central server deletion endpoint
   try {
-    await authFetch('/api/user/delete', {
+    await fetch('/api/user/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -683,15 +683,15 @@ export function isModulaAccount(userOrNickname?: Partial<UserProfile> | string |
   if (!userOrNickname) return false;
   if (typeof userOrNickname === 'string') {
     const clean = userOrNickname.trim().toLowerCase().replace(/^@/, '');
-    return clean === 'modula' || clean === 'modular' || clean === 'usr_admin_modula';
+    return clean === 'modula' || clean === 'usr_admin_modula';
   }
   if (typeof userOrNickname === 'object') {
-    if (userOrNickname.id === 'usr_admin_modula' || userOrNickname.isAdmin === true) return true;
+    if (userOrNickname.id === 'usr_admin_modula') return true;
     const nick = (userOrNickname.nickname || '').trim().toLowerCase().replace(/^@/, '');
-    if (nick === 'modula' || nick === 'modular') return true;
+    if (nick === 'modula') return true;
     if ((userOrNickname as any).authorNickname) {
       const aNick = (userOrNickname as any).authorNickname.trim().toLowerCase().replace(/^@/, '');
-      if (aNick === 'modula' || aNick === 'modular') return true;
+      if (aNick === 'modula') return true;
     }
   }
   return false;
@@ -704,36 +704,37 @@ export function isModulaAccount(userOrNickname?: Partial<UserProfile> | string |
  */
 export function sanitizeUserProfile<T extends Partial<UserProfile>>(user: T): T {
   if (!user) return user;
-  const cleaned = stripSensitiveUserFields(user as Record<string, any>) as T;
-  if (isModulaAccount(cleaned)) {
+  if (isModulaAccount(user)) {
     return {
-      ...cleaned,
+      ...user,
       department: '',
       level: '',
+      accountType: 'Admin',
       matricNumber: '',
+      isAdmin: true,
       reputationScore: 0,
       searchDiscoverable: false,
       allowDirectMessagesFrom: 'followers',
       isPrivate: true,
     };
   }
-  const cleanNick = (cleaned.nickname || '').trim().toLowerCase().replace(/^@/, '');
+  const cleanNick = (user.nickname || '').trim().toLowerCase().replace(/^@/, '');
   const isGuest =
-    cleaned.accountType === 'Guest' ||
-    cleaned.badgeTitle === 'Guest' ||
-    (cleanNick.startsWith('guest_') && cleaned.accountType !== 'Student' && !cleaned.isAdmin);
+    user.accountType === 'Guest' ||
+    user.badgeTitle === 'Guest' ||
+    (cleanNick.startsWith('guest_') && user.accountType !== 'Student' && !user.isAdmin);
 
   if (isGuest) {
     return {
-      ...cleaned,
+      ...user,
       accountType: 'Guest',
       matricNumber: '',
       department: '',
       level: '',
-      badgeTitle: cleaned.badgeTitle === 'FUHSI Student' ? 'Guest' : (cleaned.badgeTitle || 'Guest'),
+      badgeTitle: user.badgeTitle === 'FUHSI Student' ? 'Guest' : (user.badgeTitle || 'Guest'),
     };
   }
-  return cleaned;
+  return user;
 }
 
 export function sanitizeModulaProfile<T extends Partial<UserProfile>>(user: T): T {
@@ -751,7 +752,7 @@ export function filterOutModula<T extends Partial<UserProfile> | { nickname?: st
     const nick = (item as any).nickname || (item as any).authorNickname || (item as any).sellerNickname || '';
     if (isModulaAccount(nick)) return false;
     const clean = typeof nick === 'string' ? nick.trim().toLowerCase().replace(/^@/, '') : '';
-    if (clean === 'modula' || clean === 'modular') return false;
+    if (clean === 'modula') return false;
     const id = (item as any).id || '';
     if (id === 'usr_admin_modula') return false;
     return true;
@@ -770,13 +771,7 @@ export function formatJoinDate(user?: Partial<UserProfile> | null): string {
   }
 
   // Pre-existing administrator account
-  if (
-    user.id === 'usr_admin_modula' ||
-    user.nickname === '@modula' ||
-    user.nickname === 'modula' ||
-    user.nickname === '@modular' ||
-    user.nickname === 'modular'
-  ) {
+  if (user.id === 'usr_admin_modula' || user.nickname === '@modula' || user.nickname === 'modula') {
     return 'Sep 2024';
   }
 
@@ -815,10 +810,38 @@ export function formatJoinDate(user?: Partial<UserProfile> | null): string {
   return fallbackDate;
 }
 
-export const DEFAULT_USERS_LIST: UserProfile[] = [];
+export const DEFAULT_USERS_LIST: UserProfile[] = [
+  {
+    id: 'usr_admin_modula',
+    nickname: '@modula',
+    accountType: 'Admin',
+    realName: 'Administrator',
+    matricNumber: '',
+    studentEmail: 'fuhsiconnectsupport@gmail.com',
+    emergencyHomePhone: '08000000000',
+    department: '',
+    level: '',
+    bio: 'Internal Platform Control Account (@modula).',
+    avatarKey: '1',
+    badgeType: 'GOLD',
+    badgeTitle: 'Official Admin',
+    reputationScore: 0,
+    isVerified: true,
+    isApproved: true,
+    isDeclined: false,
+    isAdmin: true,
+    searchDiscoverable: false,
+    allowDirectMessagesFrom: 'followers',
+    isPrivate: true,
+    savedPassword: 'ibraheem',
+    password: 'ibraheem',
+    joinedDate: 'Sep 2024',
+    createdAt: '2024-09-01T00:00:00.000Z',
+  },
+];
 
 /**
- * Get all users cached in local browser storage. Never seeds hardcoded credentials.
+ * Get all users stored in the database. If none exists, initializes default list.
  */
 export function getStoredUsers(): UserProfile[] {
   try {
@@ -827,12 +850,15 @@ export function getStoredUsers(): UserProfile[] {
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && parsed.length > 0) {
+          // Automatically filter out any demo/mock accounts and permanently deleted users, and sanitize @modula
           const realUsers = parsed
             .filter((u) => !isDemoUser(u) && !isUserPermanentlyDeleted(u))
             .map((u) => sanitizeModulaProfile(u));
-          return mergeUsers([], realUsers)
-            .map((u) => sanitizeModulaProfile(u))
-            .filter((u) => !isUserPermanentlyDeleted(u));
+          const filteredDefaults = DEFAULT_USERS_LIST
+            .filter((u) => !isUserPermanentlyDeleted(u))
+            .map((u) => sanitizeModulaProfile(u));
+          const withDefaults = mergeUsers(filteredDefaults, realUsers).map((u) => sanitizeModulaProfile(u));
+          return withDefaults.filter((u) => !isUserPermanentlyDeleted(u));
         }
       }
     }
@@ -840,17 +866,31 @@ export function getStoredUsers(): UserProfile[] {
     console.error('Error reading user database:', err);
   }
 
-  return [];
+  // Fallback / First-time initialization
+  const initialDefaults = DEFAULT_USERS_LIST
+    .filter((u) => !isUserPermanentlyDeleted(u))
+    .map((u) => sanitizeModulaProfile(u));
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(USER_DB_KEY, JSON.stringify(initialDefaults));
+    }
+  } catch (e) {
+    console.error('Error initializing user database:', e);
+  }
+  return initialDefaults;
 }
 
 /**
- * Save user list to local cache and sync sanitized profiles via server API
+ * Save user list to database and sync across devices via Firestore and server API
  */
-export function saveStoredUsers(users: UserProfile[], skipServerSync: boolean = false): void {
+export function saveStoredUsers(users: UserProfile[]): void {
   const realOnly = users
     .map((u) => sanitizeModulaProfile(u))
     .filter((u) => !isDemoUser(u) && !isUserPermanentlyDeleted(u));
-  const cleaned = mergeUsers(realOnly, [])
+  const filteredDefaults = DEFAULT_USERS_LIST
+    .filter((u) => !isUserPermanentlyDeleted(u))
+    .map((u) => sanitizeModulaProfile(u));
+  const cleaned = mergeUsers(realOnly.length > 0 ? realOnly : filteredDefaults, [])
     .map((u) => sanitizeModulaProfile(u))
     .filter((u) => !isUserPermanentlyDeleted(u));
   try {
@@ -860,195 +900,48 @@ export function saveStoredUsers(users: UserProfile[], skipServerSync: boolean = 
   } catch (e) {
     console.error('Error saving user database:', e);
   }
-  if (skipServerSync) return;
-  let activeIsAdmin = false;
-  let activeId = '';
-  try {
-    const activeRaw = typeof localStorage !== 'undefined' ? localStorage.getItem('fuhsi_active_user') : null;
-    if (activeRaw) {
-      const active = JSON.parse(activeRaw);
-      activeIsAdmin = Boolean(active?.isAdmin && active?.id === 'usr_admin_modula');
-      activeId = String(active?.id || '');
-    }
-  } catch {}
-  if (activeIsAdmin) {
-    saveUsersBatchToFirestore(cleaned).catch((err) => {
-      console.warn('Firestore batch users sync notice:', err);
-    });
-    pushServerDbSync({ users: cleaned } as any).catch((err) => {
-      console.warn('Server users sync notice:', err);
-    });
-  } else if (activeId) {
-    const selfRecord = cleaned.find((u) => String(u.id) === activeId);
-    if (selfRecord) {
-      pushServerDbSync({ users: [selfRecord] } as any).catch((err) => {
-        console.warn('Server self-user sync notice:', err);
-      });
-    }
-  }
-}
-
-
-export function normalizeNicknameHandle(nick?: string | null): string {
-  if (!nick || typeof nick !== 'string') return '';
-  return nick.trim().toLowerCase().replace(/^@+/, '');
-}
-
-export function getSupersededUsernamesMap(): Record<string, { newNickname: string; userId?: string; changedAt?: string }> {
-  try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem('fuhsi_superseded_usernames');
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-export function getUserAllHandleAliases(
-  user?: Partial<UserProfile> | null,
-  extraHandle?: string | null
-): Set<string> {
-  const aliases = new Set<string>();
-  const add = (val?: string | null) => {
-    const clean = normalizeNicknameHandle(val);
-    if (clean) aliases.add(clean);
-  };
-  if (user) {
-    add(user.nickname);
-    if (Array.isArray(user.previousNicknames)) {
-      user.previousNicknames.forEach((p) => add(p));
-    }
-  }
-  add(extraHandle);
-  const superseded = getSupersededUsernamesMap();
-  const userId = user?.id ? String(user.id).trim() : '';
-  const currentClean = normalizeNicknameHandle(user?.nickname);
-  Object.entries(superseded).forEach(([oldClean, entry]) => {
-    if (!entry) return;
-    const eUserId = entry.userId ? String(entry.userId).trim() : '';
-    const eNewClean = normalizeNicknameHandle(entry.newNickname);
-    const matchesById = Boolean(userId && eUserId && userId === eUserId);
-    const matchesByAlias = Boolean(eNewClean && (eNewClean === currentClean || aliases.has(eNewClean)));
-    const matchesOld = Boolean(oldClean && aliases.has(normalizeNicknameHandle(oldClean)));
-    if (matchesById || matchesByAlias || matchesOld) {
-      add(oldClean);
-      add(entry.newNickname);
-    }
+  // Sync to Firestore cloud database
+  saveUsersBatchToFirestore(cleaned).catch((err) => {
+    console.error('Error batch saving users to Firestore:', err);
   });
-  return aliases;
+  // Sync to central server database asynchronously
+  pushServerDbSync({ users: cleaned } as any).catch((err) => {
+    console.error('Error syncing users to server:', err);
+  });
 }
 
-export function resolveUserIdentity(
-  identifierOrObj?: string | { userId?: string; authorId?: string; nickname?: string; authorNickname?: string } | null,
-  usersList?: UserProfile[]
-): UserProfile | undefined {
-  if (!identifierOrObj) return undefined;
-  const targetId =
-    typeof identifierOrObj === 'object'
-      ? String(identifierOrObj.userId || identifierOrObj.authorId || '').trim()
-      : '';
-  const rawNick =
-    typeof identifierOrObj === 'object'
-      ? identifierOrObj.nickname || identifierOrObj.authorNickname || ''
-      : identifierOrObj;
-  const clean = normalizeNicknameHandle(rawNick);
-  if (!targetId && !clean) return undefined;
 
-  const candidates: UserProfile[] = [];
+/**
+ * Find user by nickname (safe, non-recursive, excludes deleted accounts)
+ */
+export function findUserByNickname(nickname: string): UserProfile | undefined {
+  if (!nickname) return undefined;
+  const clean = nickname.trim().toLowerCase().replace(/^@/, '');
   try {
     if (typeof localStorage !== 'undefined') {
       const activeStr = localStorage.getItem('fuhsi_active_user');
       if (activeStr) {
         const activeUser = JSON.parse(activeStr);
-        if (activeUser && !isUserPermanentlyDeleted(activeUser)) {
-          candidates.push(activeUser);
+        if ((activeUser?.nickname || '').trim().toLowerCase().replace(/^@/, '') === clean) {
+          if (!isUserPermanentlyDeleted(activeUser)) {
+            return sanitizeUserProfile(activeUser);
+          }
         }
       }
-      if (!usersList || usersList.length === 0) {
-        const stored = localStorage.getItem(USER_DB_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            parsed.forEach((u) => {
-              if (u && !isUserPermanentlyDeleted(u)) candidates.push(u);
-            });
+      const stored = localStorage.getItem(USER_DB_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          const found = parsed.find((u) => (u?.nickname || '').trim().toLowerCase().replace(/^@/, '') === clean);
+          if (found && !isUserPermanentlyDeleted(found)) {
+            return sanitizeUserProfile(found);
           }
         }
       }
     }
-  } catch {}
-  if (Array.isArray(usersList)) {
-    usersList.forEach((u) => {
-      if (u && !isUserPermanentlyDeleted(u)) candidates.push(u);
-    });
-  }
-  DEFAULT_USERS_LIST.forEach((u) => {
-    if (u && !isUserPermanentlyDeleted(u)) candidates.push(u);
-  });
-
-  // 1. Exact ID match
-  if (targetId) {
-    const byId = candidates.find((u) => u.id && String(u.id).trim() === targetId);
-    if (byId) return sanitizeUserProfile(byId);
-  }
-
-  // 2. Exact current nickname match
-  if (clean) {
-    const byCurrent = candidates.find((u) => normalizeNicknameHandle(u.nickname) === clean);
-    if (byCurrent) return sanitizeUserProfile(byCurrent);
-
-    // 3. Match via previousNicknames on user profile
-    const byPrev = candidates.find(
-      (u) => Array.isArray(u.previousNicknames) && u.previousNicknames.some((p) => normalizeNicknameHandle(p) === clean)
-    );
-    if (byPrev) return sanitizeUserProfile(byPrev);
-
-    // 4. Match via supersededUsernames registry (userId or newNickname chain)
-    const superseded = getSupersededUsernamesMap();
-    let cursor = clean;
-    const visited = new Set<string>();
-    while (cursor && !visited.has(cursor)) {
-      visited.add(cursor);
-      const entry = superseded[cursor];
-      if (!entry) break;
-      if (entry.userId) {
-        const bySupId = candidates.find((u) => u.id && String(u.id).trim() === String(entry.userId).trim());
-        if (bySupId) return sanitizeUserProfile(bySupId);
-      }
-      const nextClean = normalizeNicknameHandle(entry.newNickname);
-      if (nextClean) {
-        const bySupNick = candidates.find((u) => normalizeNicknameHandle(u.nickname) === nextClean);
-        if (bySupNick) return sanitizeUserProfile(bySupNick);
-      }
-      cursor = nextClean;
-    }
-  }
-
-  return undefined;
-}
-
-export function doesRecordBelongToUser(
-  record: { authorId?: string; authorNickname?: string; nickname?: string; customNickname?: string } | null | undefined,
-  targetUser?: Partial<UserProfile> | null,
-  fallbackHandle?: string | null
-): boolean {
-  if (!record) return false;
-  if (record.authorId && targetUser?.id && String(record.authorId).trim() === String(targetUser.id).trim()) {
-    return true;
-  }
-  const recHandle = normalizeNicknameHandle(record.authorNickname || record.nickname || record.customNickname || '');
-  if (!recHandle) return false;
-  const aliases = getUserAllHandleAliases(targetUser, fallbackHandle);
-  return aliases.has(recHandle);
-}
-
-/**
- * Find user by nickname or userId (resolves across username edits via previousNicknames & supersededUsernames)
- */
-export function findUserByNickname(nickname: string, userId?: string): UserProfile | undefined {
-  return resolveUserIdentity({ userId, nickname });
+  } catch (e) {}
+  const fallback = DEFAULT_USERS_LIST.find((u) => (u?.nickname || '').trim().toLowerCase().replace(/^@/, '') === clean);
+  return fallback && !isUserPermanentlyDeleted(fallback) ? sanitizeUserProfile(fallback) : undefined;
 }
 
 /**
@@ -1070,7 +963,7 @@ export function isGuestAccount(userOrNickname?: Partial<UserProfile> | string | 
     return false;
   }
   const cleanNick = (userOrNickname || '').toLowerCase().replace(/^@/, '');
-  if (cleanNick === 'modula' || cleanNick === 'modular') return false;
+  if (cleanNick === 'modula') return false;
   try {
     if (typeof localStorage !== 'undefined') {
       const activeStr = localStorage.getItem('fuhsi_active_user');
@@ -1099,7 +992,7 @@ export function isGuestAccount(userOrNickname?: Partial<UserProfile> | string | 
  * Get account category: 'Admin' | 'Student' | 'Guest'
  */
 export function getUserAccountType(userOrNickname?: Partial<UserProfile> | string | null | any): 'Admin' | 'Student' | 'Guest' {
-  if (typeof userOrNickname === 'object' && userOrNickname?.isAdmin) return 'Admin';
+  if (isModulaAccount(userOrNickname)) return 'Admin';
   return isGuestAccount(userOrNickname) ? 'Guest' : 'Student';
 }
 
@@ -1159,7 +1052,7 @@ export function getApprovedMembersCount(): number {
 }
 
 /**
- * Add or update a user in the database (never stores plaintext passwords in client storage)
+ * Add or update a user in the database
  */
 export function upsertUser(user: UserProfile): UserProfile[] {
   const users = getStoredUsers();
@@ -1175,24 +1068,19 @@ export function upsertUser(user: UserProfile): UserProfile[] {
 
   const nowIso = new Date().toISOString();
   let updatedUser: UserProfile = sanitizeModulaProfile({
-    ...stripSensitiveUserFields(user as any),
+    ...user,
     updatedAt: user.updatedAt || nowIso,
   });
   if (index >= 0) {
     const existing = users[index];
-    const mergedPrevNicknames = Array.from(
-      new Set([
-        ...((existing.previousNicknames || []).map(normalizeNicknameHandle)),
-        ...((user.previousNicknames || []).map(normalizeNicknameHandle)),
-        ...(existing.nickname && normalizeNicknameHandle(existing.nickname) !== normNick
-          ? [normalizeNicknameHandle(existing.nickname)]
-          : []),
-      ])
-    ).filter((h) => h && h !== normNick);
-    users[index] = sanitizeModulaProfile({
-      ...stripSensitiveUserFields(existing as any),
-      ...stripSensitiveUserFields(user as any),
-      previousNicknames: mergedPrevNicknames,
+    const existingPassword = (existing as any).savedPassword || (existing as any).password;
+    const incomingPassword = (user as any).savedPassword || (user as any).password;
+    const finalPassword = incomingPassword || existingPassword;
+    users[index] = sanitizeModulaProfile({ 
+      ...existing, 
+      ...user,
+      savedPassword: finalPassword,
+      password: finalPassword,
       updatedAt: user.updatedAt || nowIso,
     });
     updatedUser = users[index];
@@ -1200,14 +1088,15 @@ export function upsertUser(user: UserProfile): UserProfile[] {
     users.push(updatedUser);
   }
 
+  // Save single user to Firestore & server immediately
   saveUserToFirestore(updatedUser).catch((err) => {
-    console.warn('Firestore user sync notice:', err);
+    console.error('Error saving single user to Firestore:', err);
   });
   pushServerDbSync({ users: [updatedUser] } as any).catch((err) => {
-    console.warn('Server user sync notice:', err);
+    console.error('Error saving single user to server DB:', err);
   });
 
-  saveStoredUsers(users, true);
+  saveStoredUsers(users);
   try {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('fuhsi_users_updated', { detail: updatedUser }));
@@ -1218,9 +1107,52 @@ export function upsertUser(user: UserProfile): UserProfile[] {
 }
 
 /**
- * Deprecated client password storage stub: passwords are managed and hashed strictly on the backend.
+ * Permanently update password for a specific user and sync to Firestore, server DB, and localStorage
  */
-export function updateUserPassword(_identifierOrEmail: string, _newPassword: string): boolean {
+export function updateUserPassword(identifierOrEmail: string, newPassword: string): boolean {
+  if (!identifierOrEmail || !newPassword) return false;
+  const cleanId = identifierOrEmail.trim().toLowerCase().replace(/^@/, '');
+  const users = getStoredUsers();
+
+  const index = users.findIndex((u) => {
+    if (u.id && u.id.toLowerCase() === cleanId) return true;
+    if (u.nickname && u.nickname.trim().toLowerCase().replace(/^@/, '') === cleanId) return true;
+    if (u.studentEmail && u.studentEmail.trim().toLowerCase() === cleanId) return true;
+    return false;
+  });
+
+  if (index >= 0) {
+    users[index] = {
+      ...users[index],
+      savedPassword: newPassword.trim(),
+      password: newPassword.trim(),
+    };
+
+    saveUserToFirestore(users[index]).catch((err) => console.error('Error updating user password in Firestore:', err));
+    saveStoredUsers(users);
+
+    // Update active user profile in localStorage if matching
+    try {
+      const activeUserJson = localStorage.getItem('fuhsi_active_user');
+      if (activeUserJson) {
+        const active = JSON.parse(activeUserJson);
+        const matchActive = (active.id === users[index].id) ||
+          (active.nickname && active.nickname.toLowerCase().replace(/^@/, '') === cleanId) ||
+          (active.studentEmail && active.studentEmail.toLowerCase() === cleanId);
+        if (matchActive) {
+          localStorage.setItem('fuhsi_active_user', JSON.stringify({
+            ...active,
+            savedPassword: newPassword.trim(),
+            password: newPassword.trim(),
+          }));
+        }
+      }
+    } catch (e) {
+      console.error('Error updating active user password:', e);
+    }
+
+    return true;
+  }
   return false;
 }
 
@@ -1288,7 +1220,7 @@ export function updateUserBadgeAndVerification(
       updatedAt: nowIso,
     };
     users[targetIdx] = updatedUser;
-    saveUserToFirestore(updatedUser).catch((err) => console.warn('Firestore badge sync notice:', err));
+    saveUserToFirestore(updatedUser).catch((err) => console.error('Error saving updated badge to Firestore:', err));
     saveStoredUsers(users);
   } else {
     // If not found in users list, check active user or construct record
@@ -1318,7 +1250,7 @@ export function updateUserBadgeAndVerification(
     };
     updatedUser = createdUser;
     users.push(createdUser);
-    saveUserToFirestore(createdUser).catch((err) => console.warn('Firestore badge create sync notice:', err));
+    saveUserToFirestore(createdUser).catch((err) => console.error('Error saving updated badge to Firestore:', err));
     saveStoredUsers(users);
   }
 
@@ -1363,7 +1295,7 @@ export function updateUserBadgeAndVerification(
           assignedBadgeTitle: isVerified ? cleanTitle : '',
           timestamp: nowIso,
         };
-        saveVerificationRequestToFirestore(updatedReq).catch((err) => console.warn('Firestore verif sync notice:', err));
+        saveVerificationRequestToFirestore(updatedReq).catch((err) => console.error(err));
         return updatedReq;
       }
       return req;
@@ -1391,7 +1323,7 @@ export function updateUserBadgeAndVerification(
         assignedBadgeTitle: cleanTitle,
       };
       vList.unshift(newReq);
-      saveVerificationRequestToFirestore(newReq).catch((err) => console.warn('Firestore new verif sync notice:', err));
+      saveVerificationRequestToFirestore(newReq).catch((err) => console.error(err));
     }
 
     localStorage.setItem('fuhsi_verifications_db', JSON.stringify(vList));
@@ -1518,24 +1450,19 @@ export function sendVerificationNotification(
       ? `Congratulations! Your verification details have been updated. Your profile now displays your updated verification badge (${assignedColor}) across the platform.`
       : `Congratulations! Your verification has been approved, and you have been awarded the ${assignedColor} badge. Your badge is now visible across the platform.`;
 
-    const nowIso = new Date(now).toISOString();
     const verifNotif = {
       id: `verif_notif_${now}_${Math.random().toString(36).substring(2, 6)}`,
       type: 'VERIFICATION',
       title,
       message,
-      timestamp: nowIso,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      targetNickname: cleanTarget,
+      timestamp: 'Just now',
       isRead: false,
       _actionTimestamp: now,
     };
 
     const updatedNotifs = [verifNotif, ...existingNotifs];
     localStorage.setItem(notifKey, JSON.stringify(updatedNotifs));
-    saveNotificationToFirestore(cleanTarget, verifNotif).catch(() => {});
-    pushServerDbSync({ notifications: { [cleanTarget]: [verifNotif] } } as any).catch(() => {});
+    pushServerDbSync({ notifications: { [cleanTarget]: updatedNotifs } } as any).catch(() => {});
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(

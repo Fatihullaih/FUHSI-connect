@@ -1,6 +1,6 @@
 import { Post, Comment, UserProfile, Report } from '../types';
 import { isDemoUser, isDemoNickname, isDemoPost, isDemoComment } from './postGenerator';
-import { isGuestAccount, isModulaAccount, resolveUserIdentity, getUserAllHandleAliases, doesRecordBelongToUser, normalizeNicknameHandle } from './userDbUtils';
+import { isGuestAccount, isModulaAccount } from './userDbUtils';
 import { isPostDeletedLocally, isCommentDeletedLocally } from './apiSync';
 
 /**
@@ -68,21 +68,10 @@ export const calculateUserPoints = (
 ): number => {
   if (!nickname) return REPUTATION_RULES.PROFILE_COMPLETION;
 
-  const normTarget = normalizeNicknameHandle(nickname);
+  const normTarget = nickname.toLowerCase().replace(/^@/, '').trim();
   if (normTarget === 'modula' || isModulaAccount(nickname) || isModulaAccount(userProfile)) {
     return 0;
   }
-
-  const resolvedTargetUser = resolveUserIdentity(
-    { userId: userProfile?.id, nickname },
-    userProfile && userProfile.id ? [userProfile as UserProfile] : undefined
-  ) || userProfile;
-  const targetAliases = getUserAllHandleAliases(resolvedTargetUser, nickname);
-  if (normTarget) targetAliases.add(normTarget);
-  const isTargetAlias = (h?: string | null) => {
-    const clean = normalizeNicknameHandle(h);
-    return Boolean(clean && targetAliases.has(clean));
-  };
 
   let points = 0;
 
@@ -102,11 +91,13 @@ export const calculateUserPoints = (
     points += REPUTATION_RULES.PROFILE_COMPLETION;
   }
 
-  // Find all threads created by this user across all handle aliases & authorId
+  // Find all threads created by this user
   const myPosts = (allPosts || []).filter((p) => {
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname)) return true;
-    const author = normalizeNicknameHandle(p.authorNickname || p.nickname || (p as any).customNickname || '');
-    return Boolean(author && targetAliases.has(author));
+    const author = (p.authorNickname || p.nickname || (p as any).customNickname || '')
+      .toLowerCase()
+      .replace(/^@/, '')
+      .trim();
+    return author === normTarget;
   });
 
   // 2. Create a quality post (+2 per post)
@@ -120,8 +111,8 @@ export const calculateUserPoints = (
     let likesFromOthers = 0;
     if (Array.isArray(p.likedBy) && p.likedBy.length > 0) {
       likesFromOthers = p.likedBy.filter((k) => {
-        const norm = normalizeNicknameHandle(k);
-        return norm && !targetAliases.has(norm);
+        const norm = (k || '').toLowerCase().replace(/^@/, '').trim();
+        return norm && norm !== normTarget;
       }).length;
     } else {
       const totalLikes = p.likesCount ?? p.upvotes ?? 0;
@@ -139,9 +130,9 @@ export const calculateUserPoints = (
     // Only active top-level comments from other users
     (allComments || []).forEach((c) => {
       if (c && c.postId === p.id && !c.parentId) {
-        if (!doesRecordBelongToUser(c, resolvedTargetUser, nickname) && !isTargetAlias(c.authorNickname)) {
-          const commentAuthor = normalizeNicknameHandle(c.authorNickname);
-          if (commentAuthor) otherCommentsCount++;
+        const commentAuthor = (c.authorNickname || '').toLowerCase().replace(/^@/, '').trim();
+        if (commentAuthor && commentAuthor !== normTarget) {
+          otherCommentsCount++;
         }
       }
     });
@@ -156,8 +147,8 @@ export const calculateUserPoints = (
     if (Array.isArray(p.repostedBy) && p.repostedBy.length > 0) {
       const uniqueOthers = new Set(
         p.repostedBy
-          .map((k) => normalizeNicknameHandle(k))
-          .filter((k) => k && !targetAliases.has(k))
+          .map((k) => (k || '').toLowerCase().replace(/^@/, '').trim())
+          .filter((k) => k && k !== normTarget)
       );
       count = uniqueOthers.size;
     } else {
@@ -171,13 +162,17 @@ export const calculateUserPoints = (
   const uniquePeerPostsReposted = new Set<string>();
   (allPosts || []).forEach((p) => {
     if (!p) return;
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname) || isTargetAlias(p.authorNickname || p.nickname)) return;
+    const authorNorm = (p.authorNickname || p.nickname || '').toLowerCase().replace(/^@/, '').trim();
+    if (authorNorm === normTarget) return; // Cannot earn points for reposting own post
 
     // Check if user is in repostedBy
-    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => isTargetAlias(k));
+    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => {
+      return (k || '').toLowerCase().replace(/^@/, '').trim() === normTarget;
+    });
 
     // Or if this is a repost post created by target user referencing this peer post
-    const isMyRepostItem = p.isRepost && isTargetAlias(p.reposterNickname || p.authorNickname);
+    const isMyRepostItem = p.isRepost && (p.reposterNickname || p.authorNickname || '')
+      .toLowerCase().replace(/^@/, '').trim() === normTarget;
 
     if (inRepostedBy || (isMyRepostItem && p.repostedPostId)) {
       uniquePeerPostsReposted.add(p.repostedPostId || p.id);
@@ -200,7 +195,8 @@ export const calculateUserPoints = (
 
   // - Multiple valid reports (-20)
   const validReportsForUser = (allReports || []).filter((r) => {
-    return !isTargetAlias(r.reporterNickname);
+    const reporter = (r.reporterNickname || '').toLowerCase().replace(/^@/, '').trim();
+    return reporter !== normTarget;
   }).length;
 
   if (validReportsForUser >= 2 || (userProfile?.strikes && userProfile.strikes >= 2)) {
@@ -235,7 +231,7 @@ export const getUserPointsBreakdown = (
     };
   }
 
-  const normTarget = normalizeNicknameHandle(nickname);
+  const normTarget = nickname.toLowerCase().replace(/^@/, '').trim();
   if (normTarget === 'modula' || isModulaAccount(nickname) || isModulaAccount(userProfile)) {
     return {
       profileCompletion: 0,
@@ -249,17 +245,6 @@ export const getUserPointsBreakdown = (
       total: 0,
     };
   }
-
-  const resolvedTargetUser = resolveUserIdentity(
-    { userId: userProfile?.id, nickname },
-    userProfile && userProfile.id ? [userProfile as UserProfile] : undefined
-  ) || userProfile;
-  const targetAliases = getUserAllHandleAliases(resolvedTargetUser, nickname);
-  if (normTarget) targetAliases.add(normTarget);
-  const isTargetAlias = (h?: string | null) => {
-    const clean = normalizeNicknameHandle(h);
-    return Boolean(clean && targetAliases.has(clean));
-  };
 
   const isProfileComplete = Boolean(
     userProfile?.nickname ||
@@ -275,8 +260,11 @@ export const getUserPointsBreakdown = (
   const profilePts = isProfileComplete ? REPUTATION_RULES.PROFILE_COMPLETION : 0;
 
   const myPosts = (allPosts || []).filter((p) => {
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname)) return true;
-    return isTargetAlias(p.authorNickname || p.nickname || (p as any).customNickname);
+    const author = (p.authorNickname || p.nickname || (p as any).customNickname || '')
+      .toLowerCase()
+      .replace(/^@/, '')
+      .trim();
+    return author === normTarget;
   });
 
   const validPosts = myPosts.filter((p) => p.status !== 'Removed');
@@ -286,8 +274,8 @@ export const getUserPointsBreakdown = (
   myPosts.forEach((p) => {
     if (Array.isArray(p.likedBy) && p.likedBy.length > 0) {
       totalLikesFromOthers += p.likedBy.filter((k) => {
-        const norm = normalizeNicknameHandle(k);
-        return norm && !targetAliases.has(norm);
+        const norm = (k || '').toLowerCase().replace(/^@/, '').trim();
+        return norm && norm !== normTarget;
       }).length;
     } else {
       const totalLikes = p.likesCount ?? p.upvotes ?? 0;
@@ -301,8 +289,9 @@ export const getUserPointsBreakdown = (
   myPosts.forEach((p) => {
     (allComments || []).forEach((c) => {
       if (c && c.postId === p.id && !c.parentId) {
-        if (!doesRecordBelongToUser(c, resolvedTargetUser, nickname) && !isTargetAlias(c.authorNickname)) {
-          if (normalizeNicknameHandle(c.authorNickname)) totalCommentsFromOthers++;
+        const commentAuthor = (c.authorNickname || '').toLowerCase().replace(/^@/, '').trim();
+        if (commentAuthor && commentAuthor !== normTarget) {
+          totalCommentsFromOthers++;
         }
       }
     });
@@ -314,8 +303,8 @@ export const getUserPointsBreakdown = (
     if (Array.isArray(p.repostedBy) && p.repostedBy.length > 0) {
       const uniqueOthers = new Set(
         p.repostedBy
-          .map((k) => normalizeNicknameHandle(k))
-          .filter((k) => k && !targetAliases.has(k))
+          .map((k) => (k || '').toLowerCase().replace(/^@/, '').trim())
+          .filter((k) => k && k !== normTarget)
       );
       totalRepostsReceived += uniqueOthers.size;
     } else {
@@ -327,10 +316,14 @@ export const getUserPointsBreakdown = (
   const uniquePeerPostsReposted = new Set<string>();
   (allPosts || []).forEach((p) => {
     if (!p) return;
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname) || isTargetAlias(p.authorNickname || p.nickname)) return;
+    const authorNorm = (p.authorNickname || p.nickname || '').toLowerCase().replace(/^@/, '').trim();
+    if (authorNorm === normTarget) return;
 
-    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => isTargetAlias(k));
-    const isMyRepostItem = p.isRepost && isTargetAlias(p.reposterNickname || p.authorNickname);
+    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => {
+      return (k || '').toLowerCase().replace(/^@/, '').trim() === normTarget;
+    });
+    const isMyRepostItem = p.isRepost && (p.reposterNickname || p.authorNickname || '')
+      .toLowerCase().replace(/^@/, '').trim() === normTarget;
 
     if (inRepostedBy || (isMyRepostItem && p.repostedPostId)) {
       uniquePeerPostsReposted.add(p.repostedPostId || p.id);
@@ -351,7 +344,8 @@ export const getUserPointsBreakdown = (
   });
 
   const validReportsForUser = (allReports || []).filter((r) => {
-    return !isTargetAlias(r.reporterNickname);
+    const reporter = (r.reporterNickname || '').toLowerCase().replace(/^@/, '').trim();
+    return reporter !== normTarget;
   }).length;
 
   let reportPenalties = 0;
@@ -484,29 +478,24 @@ export function calculateWeeklyUserPoints(
 
   const currentWindow = customWindow || getWeeklyRankingWindow();
   const { startMs, endMs } = currentWindow;
-  const normTarget = normalizeNicknameHandle(nickname);
+  const normTarget = nickname.toLowerCase().replace(/^@/, '').trim();
   if (normTarget === 'modula' || isModulaAccount(nickname) || isModulaAccount(userProfile)) {
     return 0;
   }
 
-  const resolvedTargetUser = resolveUserIdentity(
-    { userId: userProfile?.id, nickname },
-    userProfile && userProfile.id ? [userProfile as UserProfile] : undefined
-  ) || userProfile;
-  const targetAliases = getUserAllHandleAliases(resolvedTargetUser, nickname);
-  if (normTarget) targetAliases.add(normTarget);
-  const isTargetAlias = (h?: string | null) => {
-    const clean = normalizeNicknameHandle(h);
-    return Boolean(clean && targetAliases.has(clean));
-  };
-
   let points = 0;
 
-  // Find all active, non-deleted posts by this user (including across username edits)
+  // IMPORTANT: Profile completion points (+20) are excluded from weekly rankings.
+  // Profile completion points belong exclusively to all-time reputation (calculateUserPoints).
+
+  // Find all active, non-deleted posts by this user
   const myPosts = (allPosts || []).filter((p) => {
     if (!isPostActiveAndValid(p)) return false;
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname)) return true;
-    return isTargetAlias(p.authorNickname || p.nickname || (p as any).customNickname);
+    const author = (p.authorNickname || p.nickname || (p as any).customNickname || '')
+      .toLowerCase()
+      .replace(/^@/, '')
+      .trim();
+    return author === normTarget;
   });
 
   // 1. Posts created within current Sunday-Saturday window (+2 per post)
@@ -527,8 +516,8 @@ export function calculateWeeklyUserPoints(
     let likesCount = 0;
     if (Array.isArray(p.likedBy) && p.likedBy.length > 0) {
       likesCount = p.likedBy.filter((k) => {
-        const norm = normalizeNicknameHandle(k);
-        return norm && !targetAliases.has(norm);
+        const norm = (k || '').toLowerCase().replace(/^@/, '').trim();
+        return norm && norm !== normTarget;
       }).length;
     } else {
       const totalLikes = p.likesCount ?? p.upvotes ?? 0;
@@ -547,8 +536,9 @@ export function calculateWeeklyUserPoints(
     if (commentTime >= startMs && commentTime <= endMs) {
       const targetPost = myPosts.find((p) => p.id === c.postId);
       if (targetPost) {
-        if (!doesRecordBelongToUser(c, resolvedTargetUser, nickname) && !isTargetAlias(c.authorNickname)) {
-          if (normalizeNicknameHandle(c.authorNickname)) points += REPUTATION_RULES.RECEIVE_COMMENT;
+        const commentAuthor = (c.authorNickname || '').toLowerCase().replace(/^@/, '').trim();
+        if (commentAuthor && commentAuthor !== normTarget) {
+          points += REPUTATION_RULES.RECEIVE_COMMENT;
         }
       }
     }
@@ -562,8 +552,8 @@ export function calculateWeeklyUserPoints(
       if (Array.isArray(p.repostedBy) && p.repostedBy.length > 0) {
         const uniqueOthers = new Set(
           p.repostedBy
-            .map((k) => normalizeNicknameHandle(k))
-            .filter((k) => k && !targetAliases.has(k))
+            .map((k) => (k || '').toLowerCase().replace(/^@/, '').trim())
+            .filter((k) => k && k !== normTarget)
         );
         count = uniqueOthers.size;
       } else {
@@ -577,12 +567,16 @@ export function calculateWeeklyUserPoints(
   const weeklyPeerPostsReposted = new Set<string>();
   (allPosts || []).forEach((p) => {
     if (!isPostActiveAndValid(p)) return;
-    if (doesRecordBelongToUser(p, resolvedTargetUser, nickname) || isTargetAlias(p.authorNickname || p.nickname)) return;
+    const authorNorm = (p.authorNickname || p.nickname || '').toLowerCase().replace(/^@/, '').trim();
+    if (authorNorm === normTarget) return;
 
     const postTime = parseItemTimestamp(p);
     const isThisWeek = postTime >= startMs && postTime <= endMs;
-    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => isTargetAlias(k));
-    const isMyRepostItem = p.isRepost && isTargetAlias(p.reposterNickname || p.authorNickname);
+    const inRepostedBy = Array.isArray(p.repostedBy) && p.repostedBy.some((k) => {
+      return (k || '').toLowerCase().replace(/^@/, '').trim() === normTarget;
+    });
+    const isMyRepostItem = p.isRepost && (p.reposterNickname || p.authorNickname || '')
+      .toLowerCase().replace(/^@/, '').trim() === normTarget;
 
     if ((inRepostedBy || isMyRepostItem) && isThisWeek) {
       weeklyPeerPostsReposted.add(p.repostedPostId || p.id);
@@ -591,7 +585,10 @@ export function calculateWeeklyUserPoints(
   points += weeklyPeerPostsReposted.size * REPUTATION_RULES.PERFORM_REPOST;
 
   // 6. Penalties for violations occurring this week
-  myPosts.forEach((p) => {
+  (allPosts || []).forEach((p) => {
+    if (!p) return;
+    const author = (p.authorNickname || p.nickname || '').toLowerCase().replace(/^@/, '').trim();
+    if (author !== normTarget) return;
     const postTime = parseItemTimestamp(p);
     if (postTime >= startMs && postTime <= endMs) {
       const flagReason = (p.flagReason || '').toLowerCase();

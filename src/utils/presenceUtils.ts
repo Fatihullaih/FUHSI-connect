@@ -2,7 +2,6 @@ import { UserProfile, FollowRecord } from '../types';
 import { saveUserToFirestore } from '../lib/firestoreSync';
 import { normalizeNickname } from './messagingUtils';
 import { isUserFollowing, normalizeHandle, getStoredFollows } from './followUtils';
-import { authFetch } from './authSession';
 
 export const PRESENCE_ACTIVE_THRESHOLD_MS = 90 * 1000; // 90 seconds threshold for active presence
 
@@ -83,10 +82,8 @@ export function isUserOnline(user: UserProfile | { lastActiveAt?: string; isOnli
   return Boolean(user.isOnline);
 }
 
-let lastFirestorePresenceSyncMs = 0;
-
 /**
- * Updates the current active user's presence in local storage, central server DB, and Firestore
+ * Updates the current active user's presence in local storage and Firestore
  */
 export function updateActiveUserPresence(user: UserProfile | null | undefined, isOnline: boolean = true): void {
   if (!user || !user.nickname) return;
@@ -136,33 +133,15 @@ export function updateActiveUserPresence(user: UserProfile | null | undefined, i
     console.error('Error updating user presence in users db:', e);
   }
 
-  // 3. Sync lightweight presence to central server DB (works across devices even when Firestore quota is exhausted)
-  if (typeof fetch !== 'undefined') {
-    authFetch('/api/presence', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      keepalive: true,
-      body: JSON.stringify({
-        userId: user.id,
-        nickname: user.nickname,
-        isOnline,
-        lastActiveAt: nowIso,
-        showActiveStatus: user.showActiveStatus,
-      }),
-    }).catch(() => {});
-  }
-
-  // 4. Sync to Firestore (throttled every 45s unless signing off/unloading)
-  const nowMs = Date.now();
-  if (!isOnline || nowMs - lastFirestorePresenceSyncMs >= 45000) {
-    lastFirestorePresenceSyncMs = nowMs;
-    const userPayload: UserProfile = {
-      ...user,
-      lastActiveAt: nowIso,
-      isOnline: isOnline,
-    };
-    saveUserToFirestore(userPayload).catch(() => {});
-  }
+  // 3. Save to Firestore for real-time synchronization across devices
+  const userPayload: UserProfile = {
+    ...user,
+    lastActiveAt: nowIso,
+    isOnline: isOnline,
+  };
+  saveUserToFirestore(userPayload).catch((err) => {
+    console.error('Error syncing presence to Firestore:', err);
+  });
 
   // Dispatch local window event so other components immediately react
   if (typeof window !== 'undefined') {

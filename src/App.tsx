@@ -1,8 +1,18 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  EMPTY_USER_PROFILE,
+  INITIAL_USER_PROFILE,
+  INITIAL_POSTS,
+  INITIAL_COMMENTS,
+  INITIAL_MARKETPLACE_ITEMS,
+  INITIAL_PENDING_MARKETPLACE_ITEMS,
+  INITIAL_VERIFICATION_REQUESTS,
+  INITIAL_REPORTS,
+} from './data/initialData';
 import fuhsiLogo from './assets/images/fuhsi_logo_1785485694958.jpg';
 import { calculateUserPoints } from './utils/reputationUtils';
 import { useAdminPendingCounts } from './utils/adminAlertUtils';
-import { getApprovedMembersCount, getStoredUsers, saveStoredUsers, upsertUser, isGuestAccount, isUserPermanentlyDeleted, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, syncDeletedTombstones, isModulaAccount, sanitizeModulaProfile, sanitizeUserProfile, formatJoinDate, sendVerificationNotification, sendVerificationRevokedNotification, normalizeNicknameHandle, resolveUserIdentity, getUserAllHandleAliases, doesRecordBelongToUser } from './utils/userDbUtils';
+import { getApprovedMembersCount, getStoredUsers, saveStoredUsers, upsertUser, isGuestAccount, isUserPermanentlyDeleted, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, syncDeletedTombstones, isModulaAccount, sanitizeModulaProfile, sanitizeUserProfile, formatJoinDate, sendVerificationNotification, sendVerificationRevokedNotification } from './utils/userDbUtils';
 import {
   fetchServerDb,
   pushServerDbSync,
@@ -15,7 +25,6 @@ import {
   mergeVerifCandidates,
   mergeDirectMessages,
   mergeFollows,
-  mergeNotifications,
   uploadAvatarToServer,
   markPostPermanentlyDeleted,
   markCommentPermanentlyDeleted,
@@ -30,8 +39,6 @@ import {
   subscribeVerificationRequests,
   subscribeMarketplaceApproved,
   subscribeAllDirectMessages,
-  subscribeChatGroups,
-  subscribeUserNotifications,
   subscribeFollows,
   getPostFromFirestore,
   savePostToFirestore,
@@ -52,7 +59,6 @@ import {
   seedFirestoreInitialDataIfNeeded,
   purgeAllExceptAdminFromFirestore,
   cleanupModulaFirestoreDoc,
-  trySilentAdminRecoverFromFirestore,
 } from './lib/firestoreSync';
 import { initTheme, getStoredTheme, setStoredTheme, ThemeMode } from './utils/themeUtils';
 import { getUserBadgeInfo, normalizeBadgeColor } from './utils/verificationUtils';
@@ -87,100 +93,73 @@ import { VerificationBadge } from './components/VerificationBadge';
 import { AvatarIcon } from './components/AvatarIcon';
 import { DynamicFeedIcon, LeaderboardIcon, StorefrontIcon } from './components/NavIcons';
 import { Smartphone, Search, Bell, Trophy, LogIn, LogOut, User, Shield, X, ArrowLeft, Sparkles, CheckCircle2, Users, Sun, Moon, MessageCircle } from 'lucide-react';
-import { getUserNotifications, getReadNotificationIds, setReadNotificationId, getUserConversations, getDistinctUnreadSendersCount, sendUserNotification, getStoredDirectMessages } from './utils/messagingUtils';
-import { mergeFirestoreGroupsIntoStorage } from './utils/groupUtils';
+import { getUserNotifications, getReadNotificationIds, getUserConversations, getDistinctUnreadSendersCount, sendUserNotification } from './utils/messagingUtils';
 import { updateActiveUserPresence } from './utils/presenceUtils';
 import { isUserMatchingAudience } from './utils/audienceUtils';
-import { MAINTENANCE_MODE } from './config/maintenance';
-import { MaintenanceScreen } from './components/MaintenanceScreen';
-import {
-  authFetch,
-  clearAllClientAuthCaches,
-  clearSessionToken,
-  stripSensitiveUserFields,
-} from './utils/authSession';
 
-const reconcilePostAuthorWithUsers = (post: Post, usersList: UserProfile[]): Post => {
-  if (!post || !Array.isArray(usersList) || usersList.length === 0) return post;
-  let changed = false;
-  let nextPost: Post = post;
-
-  const resolved = resolveUserIdentity(
-    { userId: (post as any).authorId, nickname: post.authorNickname || (post as any).nickname },
-    usersList
-  );
-  if (resolved) {
-    const nextAuthorId = (post as any).authorId || resolved.id;
-    const nextNick = resolved.nickname || post.authorNickname;
-    if ((nextAuthorId && (post as any).authorId !== nextAuthorId) || (nextNick && post.authorNickname !== nextNick)) {
-      nextPost = {
-        ...nextPost,
-        ...(nextAuthorId ? { authorId: nextAuthorId } : {}),
-        authorNickname: nextNick,
-      };
-      changed = true;
-    }
-  }
-
-  if (nextPost.quotedPost) {
-    const nextQuoted = reconcilePostAuthorWithUsers(nextPost.quotedPost, usersList);
-    if (nextQuoted !== nextPost.quotedPost) {
-      nextPost = { ...nextPost, quotedPost: nextQuoted };
-      changed = true;
-    }
-  }
-  if (nextPost.repostedPost) {
-    const nextReposted = reconcilePostAuthorWithUsers(nextPost.repostedPost, usersList);
-    if (nextReposted !== nextPost.repostedPost) {
-      nextPost = { ...nextPost, repostedPost: nextReposted };
-      changed = true;
-    }
-  }
-
-  return changed ? nextPost : post;
-};
-
-const reconcileCommentAuthorWithUsers = (comment: Comment, usersList: UserProfile[]): Comment => {
-  if (!comment || !Array.isArray(usersList) || usersList.length === 0) return comment;
-  let changed = false;
-  let nextComment: Comment = comment;
-
-  const resolved = resolveUserIdentity(
-    { userId: (comment as any).authorId, nickname: comment.authorNickname },
-    usersList
-  );
-  if (resolved) {
-    const nextAuthorId = (comment as any).authorId || resolved.id;
-    const nextNick = resolved.nickname || comment.authorNickname;
-    if ((nextAuthorId && (comment as any).authorId !== nextAuthorId) || (nextNick && comment.authorNickname !== nextNick)) {
-      nextComment = {
-        ...nextComment,
-        ...(nextAuthorId ? { authorId: nextAuthorId } : {}),
-        authorNickname: nextNick,
-      };
-      changed = true;
-    }
-  }
-
-  if (comment.replyToNickname) {
-    const resolvedReply = resolveUserIdentity(comment.replyToNickname, usersList);
-    if (resolvedReply && resolvedReply.nickname && resolvedReply.nickname !== comment.replyToNickname) {
-      nextComment = { ...nextComment, replyToNickname: resolvedReply.nickname };
-      changed = true;
-    }
-  }
-
-  return changed ? nextComment : comment;
-};
-
-const FullApp: React.FC = () => {
+export const App: React.FC = () => {
   // Navigation State
   const [navIndex, setNavIndex] = useState(0);
   const [showPwaModal, setShowPwaModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
-  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(!MAINTENANCE_MODE);
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const raw = localStorage.getItem('fuhsi_active_user');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            parsed.id &&
+            parsed.nickname &&
+            !isUserPermanentlyDeleted(parsed) &&
+            (parsed.isApproved !== false || parsed.isAdmin)
+          ) {
+            const cleanNick = (parsed.nickname || '').toLowerCase().replace(/^@/, '');
+            // Reject any legacy, random, or auto-generated guest accounts
+            if (cleanNick.startsWith('guest_') || String(parsed.id).startsWith('usr_guest_')) {
+              localStorage.removeItem('fuhsi_active_user');
+              return false;
+            }
+            // Reject any demo or fallback accounts
+            if (isDemoUser(parsed) || isDemoNickname(parsed.nickname)) {
+              localStorage.removeItem('fuhsi_active_user');
+              return false;
+            }
+            // Check that user exists in registered database unless @modula
+            if (!isModulaAccount(parsed)) {
+              const storedUsersStr = localStorage.getItem('fuhsi_users_db');
+              if (storedUsersStr) {
+                try {
+                  const storedUsers: UserProfile[] = JSON.parse(storedUsersStr);
+                  const userExists = storedUsers.some(
+                    (u) => (u.id && u.id === parsed.id) ||
+                           (u.nickname && u.nickname.toLowerCase().replace(/^@/, '') === cleanNick)
+                  );
+                  if (!userExists) {
+                    localStorage.removeItem('fuhsi_active_user');
+                    return false;
+                  }
+                } catch {
+                  localStorage.removeItem('fuhsi_active_user');
+                  return false;
+                }
+              }
+            }
+            return true;
+          } else {
+            localStorage.removeItem('fuhsi_active_user');
+          }
+        }
+      }
+    } catch (e) {
+      console.error(e);
+      try { localStorage.removeItem('fuhsi_active_user'); } catch {}
+    }
+    return false;
+  });
   const [appTotalMembers, setAppTotalMembers] = useState<number>(() => getApprovedMembersCount());
   const [activeChatRecipient, setActiveChatRecipient] = useState<{
     nickname: string;
@@ -303,21 +282,15 @@ const FullApp: React.FC = () => {
       setNotifTrigger((prev) => prev + 1);
 
       // If active user is the one deleted, log them out immediately
-      let shouldLogoutPurged = false;
       setUserProfile((curr) => {
         if (curr && (curr.id === userId || (curr.nickname && curr.nickname.toLowerCase().replace(/^@/, '') === cleanNick))) {
-          shouldLogoutPurged = true;
+          setIsLoggedIn(false);
+          setShowProfileModal(false);
+          closeModalUI();
           return EMPTY_USER_PROFILE;
         }
         return curr;
       });
-      setTimeout(() => {
-        if (shouldLogoutPurged) {
-          setIsLoggedIn(false);
-          setShowProfileModal(false);
-          closeModalUI();
-        }
-      }, 0);
     };
 
     window.addEventListener('fuhsi-theme-changed', handleThemeEvent);
@@ -349,23 +322,56 @@ const FullApp: React.FC = () => {
     setStoredTheme(nextTheme);
   };
 
-  const EMPTY_USER_PROFILE: UserProfile = {
-    id: '',
-    nickname: '',
-    accountType: 'Student',
-    department: '',
-    level: '',
-    bio: '',
-    isVerified: false,
-    isApproved: false,
-    isAdmin: false,
-    strikes: 0,
-    isBanned: false,
-    privacyMode: 'Nickname',
-  };
-
-  // App Core State initialized strictly empty until server session verification succeeds
-  const [userProfile, setUserProfile] = useState<UserProfile>(EMPTY_USER_PROFILE);
+  // App Core State with Persistent LocalStorage Initialization
+  const [userProfile, setUserProfile] = useState<UserProfile>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const raw = localStorage.getItem('fuhsi_active_user');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            parsed.id &&
+            parsed.nickname &&
+            !isUserPermanentlyDeleted(parsed) &&
+            (parsed.isApproved !== false || parsed.isAdmin)
+          ) {
+            const cleanNick = (parsed.nickname || '').toLowerCase().replace(/^@/, '');
+            if (
+              cleanNick.startsWith('guest_') ||
+              String(parsed.id).startsWith('usr_guest_') ||
+              isDemoUser(parsed) ||
+              isDemoNickname(parsed.nickname)
+            ) {
+              return EMPTY_USER_PROFILE;
+            }
+            if (!isModulaAccount(parsed)) {
+              const storedUsersStr = localStorage.getItem('fuhsi_users_db');
+              if (storedUsersStr) {
+                try {
+                  const storedUsers: UserProfile[] = JSON.parse(storedUsersStr);
+                  const userExists = storedUsers.some(
+                    (u) => (u.id && u.id === parsed.id) ||
+                           (u.nickname && u.nickname.toLowerCase().replace(/^@/, '') === cleanNick)
+                  );
+                  if (!userExists) {
+                    return EMPTY_USER_PROFILE;
+                  }
+                } catch {
+                  return EMPTY_USER_PROFILE;
+                }
+              }
+            }
+            return isModulaAccount(parsed) ? sanitizeModulaProfile(parsed) : sanitizeUserProfile(parsed);
+          }
+        }
+      }
+    } catch (e) {
+      console.error(e);
+    }
+    return EMPTY_USER_PROFILE;
+  });
   const lastProfileSaveTimestampRef = useRef<number>(0);
   
   const [comments, setComments] = useState<Comment[]>(() => {
@@ -375,7 +381,7 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_COMMENTS;
   });
 
   const [posts, setPosts] = useState<Post[]>(() => {
@@ -421,15 +427,13 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_POSTS;
   });
 
   const postsRef = useRef<Post[]>(posts);
   postsRef.current = posts;
   const commentsRef = useRef<Comment[]>(comments);
   commentsRef.current = comments;
-  const userProfileRef = useRef<UserProfile>(userProfile);
-  userProfileRef.current = userProfile;
 
   const pendingCommentWritesRef = useRef<Map<string, { comment: Comment; expiresAt: number }>>(new Map());
   const pendingPostLikeWritesRef = useRef<
@@ -446,7 +450,7 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_MARKETPLACE_ITEMS;
   });
 
   const [pendingMarketplaceItems, setPendingMarketplaceItems] = useState<MarketplaceItem[]>(() => {
@@ -456,7 +460,7 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_PENDING_MARKETPLACE_ITEMS;
   });
 
   const [verificationRequests, setVerificationRequests] = useState<VerificationRequest[]>(() => {
@@ -466,7 +470,7 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_VERIFICATION_REQUESTS;
   });
 
   const [reports, setReports] = useState<Report[]>(() => {
@@ -476,7 +480,7 @@ const FullApp: React.FC = () => {
     } catch (e) {
       console.error(e);
     }
-    return [];
+    return INITIAL_REPORTS;
   });
 
   const [userBookmarksMap, setUserBookmarksMap] = useState<Record<string, string[]>>(() => {
@@ -612,15 +616,14 @@ const FullApp: React.FC = () => {
     } catch (e) { console.error(e); }
   }, [reports]);
 
-  // Real-time Cloud Firestore Database Listener (only active for authenticated sessions)
+  // Real-time Cloud Firestore Database Listener (Instant Sync across all devices)
   useEffect(() => {
-    if (!isLoggedIn || MAINTENANCE_MODE) return;
     let isMounted = true;
 
     // Seed initial data to Firestore if Firestore is empty
     const initialUsers = getStoredUsers();
     seedFirestoreInitialDataIfNeeded(initialUsers, posts).catch((err) =>
-      console.warn('Firestore seed check skipped:', err?.message || err)
+      console.error('Firestore seed check failed:', err)
     );
 
     // 0. Subscribe Deleted Users (Tombstones) in real-time from Firestore across all devices
@@ -694,30 +697,15 @@ const FullApp: React.FC = () => {
       setAppTotalMembers(mergedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
       setNotifTrigger((prev) => prev + 1);
 
-      // Reconcile existing posts and comments with any updated user handles
-      const curPostsForRec = postsRef.current || [];
-      const recPostsFromUsers = curPostsForRec.map((p) => reconcilePostAuthorWithUsers(p, mergedUsers));
-      if (recPostsFromUsers.some((p, i) => p !== curPostsForRec[i])) {
-        postsRef.current = recPostsFromUsers;
-        try { localStorage.setItem('fuhsi_posts_db', JSON.stringify(recPostsFromUsers)); } catch {}
-        setPosts(recPostsFromUsers);
-      }
-      const curCommentsForRec = commentsRef.current || [];
-      const recCommentsFromUsers = curCommentsForRec.map((c) => reconcileCommentAuthorWithUsers(c, mergedUsers));
-      if (recCommentsFromUsers.some((c, i) => c !== curCommentsForRec[i])) {
-        commentsRef.current = recCommentsFromUsers;
-        try { localStorage.setItem('fuhsi_comments_db', JSON.stringify(recCommentsFromUsers)); } catch {}
-        setComments(recCommentsFromUsers);
-      }
-
-      // Reconcile active logged-in user profile strictly by permanent internal ID (no handle/role fallback)
+      // Reconcile active logged-in user profile
       const activeUserJson = localStorage.getItem('fuhsi_active_user');
       if (activeUserJson) {
         try {
           const parsed = JSON.parse(activeUserJson);
           const cleanParsedNick = (parsed.nickname || '').toLowerCase().replace(/^@/, '');
           const found = mergedUsers.find(
-            (u) => Boolean(u.id && parsed.id && u.id === parsed.id)
+            (u) => (u.id && parsed.id && u.id === parsed.id) ||
+                   (isModulaAccount(parsed) && isModulaAccount(u))
           );
 
           const isDeleted = isUserPermanentlyDeleted(parsed);
@@ -728,20 +716,28 @@ const FullApp: React.FC = () => {
             isDemoNickname(parsed.nickname) ||
             (isDeleted && !parsed.isAdmin)
           ) {
-            clearAllClientAuthCaches();
+            localStorage.removeItem('fuhsi_active_user');
             setUserProfile(EMPTY_USER_PROFILE);
             setIsLoggedIn(false);
             setShowAuthModal(true);
             return;
+          } else if (!found && !isModulaAccount(parsed)) {
+            // User was created or updated locally and not yet synced to remote snapshot
+            // Preserve the user, upsert into DB, and sync to server
+            upsertUser(parsed);
+            pushServerDbSync({ users: [parsed] } as any).catch(console.error);
+            saveUserToFirestore(parsed).catch(console.error);
+            setUserProfile(parsed);
+            return;
           } else if (found) {
             if (found.isApproved === false && !parsed.isAdmin) {
-              clearAllClientAuthCaches();
+              localStorage.removeItem('fuhsi_active_user');
               setUserProfile(EMPTY_USER_PROFILE);
               setIsLoggedIn(false);
               setShowAuthModal(true);
             } else {
               setUserProfile((prev) => {
-                if (!prev) return stripSensitiveUserFields(isModulaAccount(found) ? sanitizeModulaProfile(found) : found);
+                if (!prev) return isModulaAccount(found) ? sanitizeModulaProfile(found) : found;
                 // Requirement 3 & 7 & 8: Central username is authoritative across all devices
                 const isUsernameChanged = Boolean(found.nickname && found.nickname !== prev.nickname);
                 const nextNickname = isUsernameChanged ? found.nickname : prev.nickname;
@@ -864,20 +860,17 @@ const FullApp: React.FC = () => {
 
                 if (prev.badgeType !== authoritativeBadgeType || prev.badgeTitle !== authoritativeBadgeTitle || prev.isVerified !== authoritativeIsVerified) {
                   if (typeof window !== 'undefined') {
-                    const targetNick = (finalUpdated.nickname || '').toLowerCase().replace(/^@/, '');
-                    setTimeout(() => {
-                      window.dispatchEvent(
-                        new CustomEvent('fuhsi_badge_updated', {
-                          detail: {
-                            targetNickname: targetNick,
-                            badgeType: authoritativeBadgeType,
-                            badgeTitle: authoritativeBadgeTitle,
-                            isVerified: authoritativeIsVerified,
-                            user: finalUpdated,
-                          },
-                        })
-                      );
-                    }, 0);
+                    window.dispatchEvent(
+                      new CustomEvent('fuhsi_badge_updated', {
+                        detail: {
+                          targetNickname: (finalUpdated.nickname || '').toLowerCase().replace(/^@/, ''),
+                          badgeType: authoritativeBadgeType,
+                          badgeTitle: authoritativeBadgeTitle,
+                          isVerified: authoritativeIsVerified,
+                          user: finalUpdated,
+                        },
+                      })
+                    );
                   }
                 }
 
@@ -929,17 +922,13 @@ const FullApp: React.FC = () => {
 
       const currentComments = Array.isArray(commentsRef.current) ? commentsRef.current : [];
       const mergedWithLocal = mergePosts(withPendingLikes, []);
-      const storedUsersNow = getStoredUsers();
       const reconciledPosts = mergedWithLocal.map((p) => {
         const topLevelCount = currentComments.filter((c) => c && c.postId === p.id && !c.parentId).length;
-        return reconcilePostAuthorWithUsers(
-          {
-            ...p,
-            commentsCount: topLevelCount,
-            commentCount: topLevelCount,
-          },
-          storedUsersNow
-        );
+        return {
+          ...p,
+          commentsCount: topLevelCount,
+          commentCount: topLevelCount,
+        };
       });
 
       postsRef.current = reconciledPosts;
@@ -1009,10 +998,7 @@ const FullApp: React.FC = () => {
         return c;
       });
 
-      const storedUsersNow = getStoredUsers();
-      const validComments = mergeComments(withPendingLikes, stillPendingComments).map((c) =>
-        reconcileCommentAuthorWithUsers(c, storedUsersNow)
-      );
+      const validComments = mergeComments(withPendingLikes, stillPendingComments);
       commentsRef.current = validComments;
       try {
         localStorage.setItem('fuhsi_comments_db', JSON.stringify(validComments));
@@ -1106,19 +1092,17 @@ const FullApp: React.FC = () => {
                   localStorage.setItem('fuhsi_users_db', JSON.stringify(nextUsers));
                 }
                 if (typeof window !== 'undefined') {
-                  setTimeout(() => {
-                    window.dispatchEvent(
-                      new CustomEvent('fuhsi_badge_updated', {
-                        detail: {
-                          targetNickname: cleanActiveNick,
-                          badgeType: assignedColor,
-                          badgeTitle: cleanAssignedTitle,
-                          isVerified: true,
-                          user: updatedProfile,
-                        },
-                      })
-                    );
-                  }, 0);
+                  window.dispatchEvent(
+                    new CustomEvent('fuhsi_badge_updated', {
+                      detail: {
+                        targetNickname: cleanActiveNick,
+                        badgeType: assignedColor,
+                        badgeTitle: cleanAssignedTitle,
+                        isVerified: true,
+                        user: updatedProfile,
+                      },
+                    })
+                  );
                 }
               } catch (e) {}
               return updatedProfile;
@@ -1148,19 +1132,17 @@ const FullApp: React.FC = () => {
                   localStorage.setItem('fuhsi_users_db', JSON.stringify(nextUsers));
                 }
                 if (typeof window !== 'undefined') {
-                  setTimeout(() => {
-                    window.dispatchEvent(
-                      new CustomEvent('fuhsi_badge_updated', {
-                        detail: {
-                          targetNickname: cleanActiveNick,
-                          badgeType: 'NONE',
-                          badgeTitle: '',
-                          isVerified: false,
-                          user: updatedProfile,
-                        },
-                      })
-                    );
-                  }, 0);
+                  window.dispatchEvent(
+                    new CustomEvent('fuhsi_badge_updated', {
+                      detail: {
+                        targetNickname: cleanActiveNick,
+                        badgeType: 'NONE',
+                        badgeTitle: '',
+                        isVerified: false,
+                        user: updatedProfile,
+                      },
+                    })
+                  );
                 }
               } catch (e) {}
               return updatedProfile;
@@ -1179,23 +1161,15 @@ const FullApp: React.FC = () => {
       setMarketplaceItems(validItems);
     });
 
-    // 6. Subscribe Direct Messages in real-time (merge non-destructively so local/in-flight messages are preserved)
+    // 6. Subscribe Direct Messages in real-time
     const unsubDirectMessages = subscribeAllDirectMessages((fsDirectMessages) => {
       if (!isMounted) return;
       const validMsgs = (fsDirectMessages || []).filter((d) => !isDemoDirectMessage(d));
-      const merged = mergeDirectMessages(getStoredDirectMessages(), validMsgs);
-      localStorage.setItem('fuhsi_direct_messages_db', JSON.stringify(merged));
+      localStorage.setItem('fuhsi_direct_messages_db', JSON.stringify(validMsgs));
       setNotifTrigger((prev) => prev + 1);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('fuhsi_direct_message_updated'));
       }
-    });
-
-    // 6b. Subscribe Chat Groups in real-time so unread group counts stay accurate across all tabs
-    const unsubChatGroups = subscribeChatGroups((fsGroups) => {
-      if (!isMounted) return;
-      mergeFirestoreGroupsIntoStorage(fsGroups || []);
-      setNotifTrigger((prev) => prev + 1);
     });
 
     // 7. Subscribe Following & Followers in real-time
@@ -1215,157 +1189,36 @@ const FullApp: React.FC = () => {
       unsubVerifs();
       unsubMarketplace();
       unsubDirectMessages();
-      unsubChatGroups();
       unsubFollows();
     };
-  }, [isLoggedIn]);
+  }, []);
 
-  // Real-time Firestore listener for current user's platform notifications & broadcasts
+  // Periodic Cross-Device Central Database Synchronizer
   useEffect(() => {
-    const activeNick = userProfile?.nickname;
-    if (!isLoggedIn || !activeNick) return;
-    const cleanNick = activeNick.toLowerCase().replace(/^@+/, '').trim();
-    if (!cleanNick || cleanNick.startsWith('guest_')) return;
-
-    let isActive = true;
-    const unsubNotifs = subscribeUserNotifications(cleanNick, (fsNotifs) => {
-      if (!isActive || !Array.isArray(fsNotifs)) return;
-      try {
-        const readMap = getReadNotificationIds(cleanNick);
-        const existingLocal = getUserNotifications(cleanNick);
-        const merged = mergeNotifications(existingLocal, fsNotifs).map((n) => {
-          const isBroadcast = n.targetNickname === '__all__';
-          const readByUsers = Array.isArray(n.readByUsers) ? n.readByUsers.map((u) => u.toLowerCase().replace(/^@/, '').trim()) : [];
-          const remoteRead = isBroadcast ? readByUsers.includes(cleanNick) : Boolean(n.isRead || readByUsers.includes(cleanNick));
-          if (remoteRead && !readMap[n.id]) {
-            setReadNotificationId(cleanNick, n.id, true);
-          }
-          const effectiveRead = Boolean(readMap[n.id] || remoteRead);
-          return { ...n, isRead: effectiveRead };
-        });
-
-        const userOnly = merged.filter((n) => n.targetNickname !== '__all__');
-        const broadcasts = merged.filter((n) => n.targetNickname === '__all__');
-        localStorage.setItem(`fuhsi_user_notifications_${cleanNick}`, JSON.stringify(userOnly));
-        if (broadcasts.length > 0) {
-          const existingBroadRaw = localStorage.getItem('fuhsi_broadcast_notifications');
-          const existingBroad = existingBroadRaw ? JSON.parse(existingBroadRaw) : [];
-          localStorage.setItem(
-            'fuhsi_broadcast_notifications',
-            JSON.stringify(mergeNotifications(Array.isArray(existingBroad) ? existingBroad : [], broadcasts))
-          );
-        }
-
-        setNotifTrigger((prev) => prev + 1);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('fuhsi_notification_received', { detail: { targetNickname: cleanNick } }));
-        }
-      } catch (e) {
-        console.error('Error merging Firestore notifications:', e);
-      }
-    });
-
-    return () => {
-      isActive = false;
-      unsubNotifs();
-    };
-  }, [userProfile?.nickname, isLoggedIn]);
-
-  // Periodic Cross-Device Central Database Synchronizer (only active for authenticated sessions)
-  useEffect(() => {
-    if (!isLoggedIn || MAINTENANCE_MODE) return;
     let isMounted = true;
 
     const syncWithCentralServerDb = async () => {
       const db = await fetchServerDb();
       if (!db || !isMounted) return;
 
-      // 0. Sync superseded username mapping from central server
-      if ((db as any).supersededUsernames && typeof (db as any).supersededUsernames === 'object') {
-        try {
-          const rawLocalSup = localStorage.getItem('fuhsi_superseded_usernames');
-          const localSup = rawLocalSup ? JSON.parse(rawLocalSup) : {};
-          const mergedSup: Record<string, any> = {
-            ...(localSup && typeof localSup === 'object' ? localSup : {}),
-            ...(db as any).supersededUsernames,
-          };
-          const activeUsersForPrune = Array.isArray(db.users) && db.users.length > 0 ? db.users : getStoredUsers();
-          Object.keys(mergedSup).forEach((oldKey) => {
-            const entry = mergedSup[oldKey];
-            if (!entry) return;
-            const owner = activeUsersForPrune.find(
-              (u) => entry.userId && u.id && String(u.id).trim() === String(entry.userId).trim()
-            );
-            if (owner && normalizeNicknameHandle(owner.nickname) === normalizeNicknameHandle(oldKey)) {
-              delete mergedSup[oldKey];
-            }
-          });
-          localStorage.setItem('fuhsi_superseded_usernames', JSON.stringify(mergedSup));
-        } catch {}
-      }
-
-      // 1. Sync Users List (if server has 0 non-admin users and Firebase Admin is already signed in, auto-recover silently)
+      // 1. Sync Users List
       if (Array.isArray(db.users) && db.users.length > 0) {
-        const nonAdminOnServer = db.users.filter((u) => u && !u.isAdmin && !isModulaAccount(u));
-        if (nonAdminOnServer.length === 0 && userProfile?.isAdmin) {
-          try {
-            const silentRecovered = await trySilentAdminRecoverFromFirestore();
-            if (silentRecovered && silentRecovered.users.length > 0) {
-              await pushServerDbSync({
-                users: silentRecovered.users,
-                posts: silentRecovered.posts,
-                comments: silentRecovered.comments,
-                follows: silentRecovered.follows,
-                verificationRequests: silentRecovered.verificationRequests,
-                marketplaceItems: silentRecovered.marketplaceItems,
-                pendingMarketplaceItems: silentRecovered.pendingMarketplaceItems,
-                reports: silentRecovered.reports,
-                verifCandidates: silentRecovered.verifCandidates,
-                helpDeskInquiries: silentRecovered.helpDeskInquiries,
-                notifications: silentRecovered.notifications,
-              });
-              const refreshedAfterRecovery = await fetchServerDb();
-              if (refreshedAfterRecovery && Array.isArray(refreshedAfterRecovery.users)) {
-                db.users = refreshedAfterRecovery.users;
-              }
-            }
-          } catch {}
-        }
         const validUsers = db.users.filter((u) => !isDemoUser(u) && !isDemoNickname(u.nickname));
         if (validUsers.length > 0) {
           const localStoredUsers = getStoredUsers();
           const mergedUsers = mergeUsers(localStoredUsers, validUsers);
           localStorage.setItem('fuhsi_users_db', JSON.stringify(mergedUsers));
           setAppTotalMembers(mergedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
-          const localSig = localStoredUsers.map((u) => `${u.id}:${u.nickname}:${u.isOnline ? 1 : 0}:${u.lastActiveAt || ''}:${u.updatedAt || ''}`).join('|');
-          const mergedSig = mergedUsers.map((u) => `${u.id}:${u.nickname}:${u.isOnline ? 1 : 0}:${u.lastActiveAt || ''}:${u.updatedAt || ''}`).join('|');
-          if (localSig !== mergedSig) {
-            setNotifTrigger((prev) => prev + 1);
-          }
-
-          // Reconcile current posts and comments if user handles shifted
-          const curPostsRec = postsRef.current || [];
-          const nextRecPosts = curPostsRec.map((p) => reconcilePostAuthorWithUsers(p, mergedUsers));
-          if (nextRecPosts.some((p, i) => p !== curPostsRec[i])) {
-            postsRef.current = nextRecPosts;
-            try { localStorage.setItem('fuhsi_posts_db', JSON.stringify(nextRecPosts)); } catch {}
-            setPosts(nextRecPosts);
-          }
-          const curCommentsRec = commentsRef.current || [];
-          const nextRecComments = curCommentsRec.map((c) => reconcileCommentAuthorWithUsers(c, mergedUsers));
-          if (nextRecComments.some((c, i) => c !== curCommentsRec[i])) {
-            commentsRef.current = nextRecComments;
-            try { localStorage.setItem('fuhsi_comments_db', JSON.stringify(nextRecComments)); } catch {}
-            setComments(nextRecComments);
-          }
 
           const activeUserJson = localStorage.getItem('fuhsi_active_user');
           if (activeUserJson) {
             try {
               const parsed = JSON.parse(activeUserJson);
               const cleanParsedNick = (parsed.nickname || '').toLowerCase().replace(/^@/, '');
+              const cleanParsedEmail = (parsed.studentEmail || '').toLowerCase().trim();
               const found = mergedUsers.find(
-                (u) => Boolean(u.id && parsed.id && u.id === parsed.id)
+                (u) => (u.id && parsed.id && u.id === parsed.id) ||
+                       (isModulaAccount(parsed) && isModulaAccount(u))
               );
               const isDeleted = isUserPermanentlyDeleted(parsed);
               if (
@@ -1375,20 +1228,28 @@ const FullApp: React.FC = () => {
                 isDemoNickname(parsed.nickname) ||
                 (isDeleted && !parsed.isAdmin)
               ) {
-                clearAllClientAuthCaches();
+                localStorage.removeItem('fuhsi_active_user');
                 setUserProfile(EMPTY_USER_PROFILE);
                 setIsLoggedIn(false);
                 setShowAuthModal(true);
                 return;
+              } else if (!found && !isModulaAccount(parsed)) {
+                // User was created or updated locally and not yet synced to remote snapshot
+                // Preserve the user, upsert into DB, and sync to server
+                upsertUser(parsed);
+                pushServerDbSync({ users: [parsed] } as any).catch(console.error);
+                saveUserToFirestore(parsed).catch(console.error);
+                setUserProfile(parsed);
+                return;
               } else if (found) {
                 if (found.isApproved === false && !parsed.isAdmin) {
-                  clearAllClientAuthCaches();
+                  localStorage.removeItem('fuhsi_active_user');
                   setUserProfile(EMPTY_USER_PROFILE);
                   setIsLoggedIn(false);
                   setShowAuthModal(true);
                 } else {
                   setUserProfile((prev) => {
-                    if (!prev) return stripSensitiveUserFields(isModulaAccount(found) ? sanitizeModulaProfile(found) : found);
+                    if (!prev) return isModulaAccount(found) ? sanitizeModulaProfile(found) : found;
                     // Requirement 3 & 7 & 8: Central username is authoritative across all devices
                     const isUsernameChanged = Boolean(found.nickname && found.nickname !== prev.nickname);
                     const nextNickname = isUsernameChanged ? found.nickname : prev.nickname;
@@ -1548,20 +1409,18 @@ const FullApp: React.FC = () => {
         if (pendingCreated.length > 0) {
           mergedComments = mergeComments(mergedComments, pendingCreated);
         }
-        const serverUsersList = getStoredUsers();
         mergedComments = mergedComments.map((c) => {
           const pendingLike = pendingCommentLikeWritesRef.current.get(c.id);
-          const withLike =
-            pendingLike && pendingLike.expiresAt > nowMs
-              ? {
-                  ...c,
-                  likedBy: pendingLike.likedBy,
-                  likesCount: pendingLike.likesCount,
-                  likes: pendingLike.likesCount,
-                  updatedAt: pendingLike.updatedAt,
-                }
-              : c;
-          return reconcileCommentAuthorWithUsers(withLike, serverUsersList);
+          if (pendingLike && pendingLike.expiresAt > nowMs) {
+            return {
+              ...c,
+              likedBy: pendingLike.likedBy,
+              likesCount: pendingLike.likesCount,
+              likes: pendingLike.likesCount,
+              updatedAt: pendingLike.updatedAt,
+            };
+          }
+          return c;
         });
 
         latestMergedComments = mergedComments;
@@ -1598,7 +1457,6 @@ const FullApp: React.FC = () => {
             !(p.isRepost && p.repostedPostId)
         );
 
-        const serverUsersForPosts = getStoredUsers();
         const mergedPostsRaw = mergePosts(activeCurrentPosts, validServerPosts).map((p) => {
           const pendingLike = pendingPostLikeWritesRef.current.get(p.id);
           const withLike =
@@ -1614,14 +1472,11 @@ const FullApp: React.FC = () => {
           const topLevelCount = latestMergedComments.filter(
             (c) => c && c.postId === withLike.id && !c.parentId
           ).length;
-          return reconcilePostAuthorWithUsers(
-            {
-              ...withLike,
-              commentsCount: topLevelCount,
-              commentCount: topLevelCount,
-            },
-            serverUsersForPosts
-          );
+          return {
+            ...withLike,
+            commentsCount: topLevelCount,
+            commentCount: topLevelCount,
+          };
         });
 
         if (JSON.stringify(postsRef.current) !== JSON.stringify(mergedPostsRaw)) {
@@ -1673,65 +1528,14 @@ const FullApp: React.FC = () => {
         setReports((prev) => (JSON.stringify(prev) !== JSON.stringify(db.reports) ? db.reports : prev));
       }
 
-      // 8. Sync Direct Messages (merge so real-time/in-flight messages are never wiped out)
+      // 8. Sync Direct Messages
       if (Array.isArray(db.directMessages)) {
         const validDms = db.directMessages.filter((d) => !isDemoDirectMessage(d));
-        if (validDms.length > 0) {
-          const existingLocal = getStoredDirectMessages();
-          const mergedDms = mergeDirectMessages(existingLocal, validDms);
-          if (JSON.stringify(mergedDms) !== JSON.stringify(existingLocal)) {
-            localStorage.setItem('fuhsi_direct_messages_db', JSON.stringify(mergedDms));
-            setNotifTrigger((prev) => prev + 1);
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('fuhsi_direct_message_updated'));
-            }
-          }
+        localStorage.setItem('fuhsi_direct_messages_db', JSON.stringify(validDms));
+        setNotifTrigger((prev) => prev + 1);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('fuhsi_direct_message_updated'));
         }
-      }
-
-      // 8b. Sync Platform Notifications (user-specific + campus-wide __all__ broadcasts)
-      if (db.notifications && typeof db.notifications === 'object') {
-        try {
-          const activeNick = userProfileRef.current?.nickname;
-          const cleanActiveNick = activeNick ? activeNick.toLowerCase().replace(/^@+/, '').trim() : '';
-          let notifChanged = false;
-
-          const serverBroadcasts = Array.isArray((db.notifications as any)['__all__'])
-            ? (db.notifications as any)['__all__']
-            : [];
-          if (serverBroadcasts.length > 0) {
-            const bRaw = localStorage.getItem('fuhsi_broadcast_notifications');
-            const localBroadcasts = bRaw ? JSON.parse(bRaw) : [];
-            const mergedBroadcasts = mergeNotifications(Array.isArray(localBroadcasts) ? localBroadcasts : [], serverBroadcasts);
-            if (JSON.stringify(mergedBroadcasts) !== JSON.stringify(localBroadcasts)) {
-              localStorage.setItem('fuhsi_broadcast_notifications', JSON.stringify(mergedBroadcasts));
-              notifChanged = true;
-            }
-          }
-
-          if (cleanActiveNick && !cleanActiveNick.startsWith('guest_')) {
-            const serverUserNotifs = Array.isArray((db.notifications as any)[cleanActiveNick])
-              ? (db.notifications as any)[cleanActiveNick]
-              : [];
-            if (serverUserNotifs.length > 0) {
-              const uKey = `fuhsi_user_notifications_${cleanActiveNick}`;
-              const uRaw = localStorage.getItem(uKey);
-              const localUserNotifs = uRaw ? JSON.parse(uRaw) : [];
-              const mergedUserNotifs = mergeNotifications(Array.isArray(localUserNotifs) ? localUserNotifs : [], serverUserNotifs);
-              if (JSON.stringify(mergedUserNotifs) !== JSON.stringify(localUserNotifs)) {
-                localStorage.setItem(uKey, JSON.stringify(mergedUserNotifs));
-                notifChanged = true;
-              }
-            }
-          }
-
-          if (notifChanged) {
-            setNotifTrigger((prev) => prev + 1);
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('fuhsi_notification_received', { detail: { targetNickname: cleanActiveNick } }));
-            }
-          }
-        } catch (e) {}
       }
 
       // 9. Sync Following & Followers
@@ -1759,7 +1563,7 @@ const FullApp: React.FC = () => {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleFocus);
     };
-  }, [isLoggedIn]);
+  }, []);
 
   useEffect(() => {
     if (isLoggedIn && userProfile && userProfile.id && userProfile.nickname && !isUserPermanentlyDeleted(userProfile)) {
@@ -1874,117 +1678,121 @@ const FullApp: React.FC = () => {
     }
   }, [verificationRequests, userProfile?.nickname]);
 
-  // Authoritative Server Session Restoration on Load & 401 Expiry Listener
+  // Requirement: Session & Security - Restore authenticated user session on initial load or reload
   useEffect(() => {
-    if (MAINTENANCE_MODE) {
-      setIsCheckingSession(false);
-      return;
-    }
-
-    const isAdminUrlRequested = (): boolean => {
-      try {
-        const p = window.location.pathname.toLowerCase();
-        const h = window.location.hash.toLowerCase();
-        const s = window.location.search.toLowerCase();
-        return (
-          p.includes('/admin') ||
-          h.includes('admin') ||
-          s.includes('admin') ||
-          s.includes('tab=moderation') ||
-          s.includes('nav=6')
-        );
-      } catch {
-        return false;
-      }
-    };
-
-    const stripAdminUrlIfPresent = () => {
-      try {
-        if (isAdminUrlRequested()) {
-          window.history.replaceState({}, '', '/');
-        }
-      } catch {}
-    };
-
-    let active = true;
-    const verifyServerSession = async () => {
-      try {
-        const res = await authFetch('/api/auth/session');
-        const data = await res.json().catch(() => null);
-        if (!active) return;
-
-        if (res.ok && data?.success && data?.authenticated && data?.user) {
-          const verifiedUser = stripSensitiveUserFields(
-            data.user.isAdmin && data.user.id === 'usr_admin_modula'
-              ? sanitizeModulaProfile(data.user)
-              : sanitizeUserProfile(data.user)
-          ) as UserProfile;
-
-          localStorage.setItem('fuhsi_active_user', JSON.stringify(verifiedUser));
-          setUserProfile(verifiedUser);
-          setIsLoggedIn(true);
-          setShowAuthModal(false);
-
-          if (!verifiedUser.isAdmin) {
-            stripAdminUrlIfPresent();
-            setNavIndex((prev) => (prev === 6 ? 0 : prev));
-          } else if (isAdminUrlRequested()) {
-            setNavIndex(6);
-          }
-        } else {
-          clearAllClientAuthCaches();
-          stripAdminUrlIfPresent();
-          setIsLoggedIn(false);
-          setUserProfile(EMPTY_USER_PROFILE);
-          setShowAuthModal(true);
-          setNavIndex(0);
-        }
-      } catch {
-        if (!active) return;
-        clearAllClientAuthCaches();
-        stripAdminUrlIfPresent();
+    try {
+      const activeUserJson = localStorage.getItem('fuhsi_active_user');
+      if (!activeUserJson) {
         setIsLoggedIn(false);
         setUserProfile(EMPTY_USER_PROFILE);
         setShowAuthModal(true);
-        setNavIndex(0);
-      } finally {
-        if (active) setIsCheckingSession(false);
+        cleanupModulaFirestoreDoc().catch(() => {});
+        return;
       }
-    };
+      let parsed = JSON.parse(activeUserJson);
+      if (!parsed || !parsed.nickname || !parsed.id || isUserPermanentlyDeleted(parsed)) {
+        localStorage.removeItem('fuhsi_active_user');
+        setIsLoggedIn(false);
+        setUserProfile(EMPTY_USER_PROFILE);
+        setShowAuthModal(true);
+        cleanupModulaFirestoreDoc().catch(() => {});
+        return;
+      }
+      const cleanNick = (parsed.nickname || '').toLowerCase().replace(/^@/, '');
+      if (
+        cleanNick.startsWith('guest_') ||
+        String(parsed.id).startsWith('usr_guest_') ||
+        isDemoUser(parsed) ||
+        isDemoNickname(parsed.nickname)
+      ) {
+        localStorage.removeItem('fuhsi_active_user');
+        setIsLoggedIn(false);
+        setUserProfile(EMPTY_USER_PROFILE);
+        setShowAuthModal(true);
+        cleanupModulaFirestoreDoc().catch(() => {});
+        return;
+      }
 
-    verifyServerSession();
+      // Check if user exists in registered users database unless @modula
+      const storedUsers = localStorage.getItem('fuhsi_users_db');
+      let found: UserProfile | undefined = undefined;
+      if (storedUsers) {
+        try {
+          const list: UserProfile[] = JSON.parse(storedUsers);
+          found = list.find(
+            (u) => (u.id && parsed.id && u.id === parsed.id) ||
+                   (isModulaAccount(parsed) && isModulaAccount(u))
+          );
+        } catch {}
+      }
 
-    const handleSessionExpired = () => {
-      clearAllClientAuthCaches();
-      stripAdminUrlIfPresent();
-      setUserProfile(EMPTY_USER_PROFILE);
+      // If user does not exist in registered users and is not @modula admin, reject
+      if (!found && !isModulaAccount(parsed)) {
+        localStorage.removeItem('fuhsi_active_user');
+        setIsLoggedIn(false);
+        setUserProfile(EMPTY_USER_PROFILE);
+        setShowAuthModal(true);
+        cleanupModulaFirestoreDoc().catch(() => {});
+        return;
+      }
+
+      if (found) {
+        parsed = {
+          ...parsed,
+          ...found,
+          nickname: found.nickname || parsed.nickname,
+          matricNumber: isModulaAccount(parsed) ? '' : (found.matricNumber || parsed.matricNumber || ''),
+          avatarUrl: found.avatarUrl || parsed.avatarUrl,
+        };
+      }
+      if (isModulaAccount(parsed)) {
+        parsed = sanitizeModulaProfile(parsed);
+        localStorage.setItem('fuhsi_active_user', JSON.stringify(parsed));
+      }
+
+      if (parsed.isApproved === false && !parsed.isAdmin) {
+        localStorage.removeItem('fuhsi_active_user');
+        setIsLoggedIn(false);
+        setUserProfile(EMPTY_USER_PROFILE);
+        setShowAuthModal(true);
+        cleanupModulaFirestoreDoc().catch(() => {});
+        return;
+      }
+
+      setUserProfile(parsed);
+      setIsLoggedIn(true);
+      setShowAuthModal(false);
+      cleanupModulaFirestoreDoc().catch(() => {});
+
+      // Asynchronously fetch current authoritative account from central server by permanent internal ID
+      if (parsed.id && !isModulaAccount(parsed)) {
+        fetch(`/api/users/${encodeURIComponent(parsed.id)}`)
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (data?.success && data?.user) {
+              const centralUser = data.user;
+              setUserProfile((cur) => {
+                if (!cur || cur.id !== centralUser.id) return cur;
+                const nextUser = {
+                  ...cur,
+                  ...centralUser,
+                  nickname: centralUser.nickname || cur.nickname,
+                  matricNumber: isModulaAccount(cur) ? '' : (centralUser.matricNumber || cur.matricNumber || ''),
+                };
+                localStorage.setItem('fuhsi_active_user', JSON.stringify(nextUser));
+                return nextUser;
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    } catch (e) {
+      console.error(e);
+      try { localStorage.removeItem('fuhsi_active_user'); } catch {}
       setIsLoggedIn(false);
-      setShowProfileModal(false);
+      setUserProfile(EMPTY_USER_PROFILE);
       setShowAuthModal(true);
-      setModalStack([]);
-      setNavIndex(0);
-    };
-
-    const handleUrlCheck = () => {
-      setUserProfile((curr) => {
-        if (!curr?.isAdmin) {
-          stripAdminUrlIfPresent();
-          setNavIndex((prev) => (prev === 6 ? 0 : prev));
-        }
-        return curr;
-      });
-    };
-
-    window.addEventListener('fuhsi_session_expired', handleSessionExpired);
-    window.addEventListener('popstate', handleUrlCheck);
-    window.addEventListener('hashchange', handleUrlCheck);
-
-    return () => {
-      active = false;
-      window.removeEventListener('fuhsi_session_expired', handleSessionExpired);
-      window.removeEventListener('popstate', handleUrlCheck);
-      window.removeEventListener('hashchange', handleUrlCheck);
-    };
+    }
   }, []);
 
   // Filter & Selected Item Modals
@@ -2016,41 +1824,25 @@ const FullApp: React.FC = () => {
 
   const [modalStack, setModalStack] = useState<ModalStackItem[]>([]);
   const [navHistory, setNavHistory] = useState<number[]>([0]);
-  const navIndexRef = useRef<number>(navIndex);
-  navIndexRef.current = navIndex;
-  const navHistoryRef = useRef<number[]>(navHistory);
-  navHistoryRef.current = navHistory;
-  const modalStackRef = useRef<ModalStackItem[]>(modalStack);
-  modalStackRef.current = modalStack;
 
-  // Tab Navigation with History Tracking & Strict Admin/Guest Guards
+  // Tab Navigation with History Tracking
   const handleNavChange = useCallback((newIndex: number) => {
-    // Only verified Admin (@modula) can navigate to Moderation Console (6)
-    if (newIndex === 6 && (!userProfile?.isAdmin || userProfile?.id !== 'usr_admin_modula')) {
-      return;
-    }
     // Guest accounts do not have access to Campus Hub (Marketplace, 2) or Chats (4)
     if (isGuestAccount(userProfile) && (newIndex === 2 || newIndex === 4)) {
       return;
     }
-    if (navIndexRef.current === newIndex) return;
-    navIndexRef.current = newIndex;
-    setNavIndex(newIndex);
-    setNavHistory((prev) => {
-      const next = [...prev, newIndex];
-      navHistoryRef.current = next;
-      return next;
+    setNavIndex((prevNav) => {
+      if (prevNav === newIndex) return prevNav;
+      setNavHistory((prev) => [...prev, newIndex]);
+      try {
+        window.history.pushState({ type: 'nav', index: newIndex, time: Date.now() }, '');
+      } catch (e) { console.error(e); }
+      return newIndex;
     });
-    try {
-      window.history.pushState({ type: 'nav', index: newIndex, time: Date.now() }, '');
-    } catch (e) { console.warn('History pushState notice:', e); }
   }, [userProfile]);
 
-  // Safety fallback: Ensure non-admins cannot access Admin Console (6) and guests cannot access Hub/Chats
+  // Safety fallback: Ensure guests are never left on Hub&Fund or Chats
   useEffect(() => {
-    if (navIndex === 6 && (!userProfile?.isAdmin || userProfile?.id !== 'usr_admin_modula')) {
-      setNavIndex(0);
-    }
     if (isGuestAccount(userProfile) && (navIndex === 2 || navIndex === 4)) {
       setNavIndex(0);
     }
@@ -2100,45 +1892,34 @@ const FullApp: React.FC = () => {
   }, [openSettingsVerification]);
 
   const openAuthorProfile = useCallback((post: Post) => {
-    const rawTargetNick = post.authorNickname || (post as any).nickname || '';
-    const targetAuthorId = (post as any).authorId ? String((post as any).authorId).trim() : undefined;
-    const storedUsers = getStoredUsers();
-    const resolvedUser = resolveUserIdentity(
-      { userId: targetAuthorId, nickname: rawTargetNick },
-      storedUsers
-    );
-
-    const isSelf =
-      Boolean(userProfile?.id && resolvedUser?.id && userProfile.id === resolvedUser.id) ||
-      Boolean(userProfile?.id && targetAuthorId && userProfile.id === targetAuthorId) ||
-      doesRecordBelongToUser(
-        { authorId: targetAuthorId, authorNickname: rawTargetNick },
-        userProfile,
-        userProfile?.nickname
-      );
+    const targetNick = (post.authorNickname || (post as any).nickname || '').toLowerCase().replace(/^@/, '');
+    const myNick = (userProfile?.nickname || '').toLowerCase().replace(/^@/, '');
 
     // If the clicked profile is the current user's own profile, open My Profile directly
-    if (isSelf) {
+    if (myNick && targetNick === myNick) {
       openProfileModal();
       return;
     }
 
     let enrichedPost = { ...post };
-    if (resolvedUser) {
-      enrichedPost.authorId = resolvedUser.id;
-      enrichedPost.authorNickname = resolvedUser.nickname || rawTargetNick;
-      enrichedPost.authorAvatarKey = resolvedUser.avatarKey || post.authorAvatarKey || 'caduceus';
-      enrichedPost.authorAvatarUrl = resolvedUser.avatarUrl || post.authorAvatarUrl;
-      enrichedPost.authorBadgeType = resolvedUser.badgeType || post.authorBadgeType || 'NONE';
-      enrichedPost.authorBadgeTitle = resolvedUser.badgeTitle || post.authorBadgeTitle || '';
-      (enrichedPost as any).authorIsVerified = resolvedUser.isVerified ?? post.isVerified;
-      enrichedPost.authorPoints = calculateUserPoints(
-        resolvedUser.nickname,
-        resolvedUser,
-        postsRef.current || posts,
-        commentsRef.current || comments,
-        reports
-      );
+    try {
+      const storedUsers = localStorage.getItem('fuhsi_users_db');
+      if (storedUsers) {
+        const userList = JSON.parse(storedUsers);
+        if (Array.isArray(userList)) {
+          const found = userList.find((u: any) => u.nickname && u.nickname.toLowerCase().replace(/^@/, '') === targetNick);
+          if (found) {
+            enrichedPost.authorAvatarKey = found.avatarKey || post.authorAvatarKey || 'caduceus';
+            enrichedPost.authorAvatarUrl = found.avatarUrl || post.authorAvatarUrl;
+            enrichedPost.authorBadgeType = found.badgeType || post.authorBadgeType || 'NONE';
+            enrichedPost.authorBadgeTitle = found.badgeTitle || post.authorBadgeTitle || '';
+            (enrichedPost as any).authorIsVerified = found.isVerified ?? post.isVerified;
+            enrichedPost.authorPoints = calculateUserPoints(found.nickname, found, posts, comments, reports);
+          }
+        }
+      }
+    } catch (e) {
+      console.error(e);
     }
 
     setSelectedAuthorPost(enrichedPost);
@@ -2146,7 +1927,7 @@ const FullApp: React.FC = () => {
     try {
       window.history.pushState({ type: 'modal', modalType: 'authorProfile', id: enrichedPost.id, time: Date.now() }, '');
     } catch (e) { console.error(e); }
-  }, [userProfile, openProfileModal, reports]);
+  }, [userProfile?.nickname, openProfileModal]);
 
   const openCreatePostModal = useCallback(() => {
     setShowCreatePostModal(true);
@@ -2200,44 +1981,44 @@ const FullApp: React.FC = () => {
   }, [handleNavChange, userProfile]);
 
   const popModalState = useCallback(() => {
-    const prevStack = modalStackRef.current;
-    if (prevStack.length === 0) {
-      setSelectedPost(null);
-      setSelectedAuthorPost(null);
-      setShowProfileModal(false);
-      setShowCreatePostModal(false);
-      setShowAuthModal(false);
-      setShowPwaModal(false);
-      setShowFollowersDirectoryModal(false);
-      if (window.location.pathname.startsWith('/post/') || window.location.search.includes('post=')) {
+    setModalStack((prevStack) => {
+      if (prevStack.length === 0) {
+        setSelectedPost(null);
+        setSelectedAuthorPost(null);
+        setShowProfileModal(false);
+        setShowCreatePostModal(false);
+        setShowAuthModal(false);
+        setShowPwaModal(false);
+        setShowFollowersDirectoryModal(false);
+        if (window.location.pathname.startsWith('/post/') || window.location.search.includes('post=')) {
+          try {
+            window.history.replaceState(null, '', '/');
+          } catch (e) { console.error(e); }
+        }
+        return [];
+      }
+      const newStack = [...prevStack];
+      const popped = newStack.pop();
+      if (popped?.type === 'postDetail' && (window.location.pathname.startsWith('/post/') || window.location.search.includes('post='))) {
         try {
           window.history.replaceState(null, '', '/');
-        } catch (e) { console.warn('History replaceState notice:', e); }
+        } catch (e) { console.error(e); }
       }
-      return;
-    }
-    const newStack = [...prevStack];
-    const popped = newStack.pop();
-    modalStackRef.current = newStack;
-    setModalStack(newStack);
 
-    if (popped?.type === 'postDetail' && (window.location.pathname.startsWith('/post/') || window.location.search.includes('post='))) {
-      try {
-        window.history.replaceState(null, '', '/');
-      } catch (e) { console.warn('History replaceState notice:', e); }
-    }
+      const lastPost = newStack.slice().reverse().find((item) => item.type === 'postDetail');
+      setSelectedPost(lastPost ? (lastPost as any).post : null);
 
-    const lastPost = newStack.slice().reverse().find((item) => item.type === 'postDetail');
-    setSelectedPost(lastPost ? (lastPost as any).post : null);
+      const lastAuthor = newStack.slice().reverse().find((item) => item.type === 'authorProfile');
+      setSelectedAuthorPost(lastAuthor ? (lastAuthor as any).post : null);
 
-    const lastAuthor = newStack.slice().reverse().find((item) => item.type === 'authorProfile');
-    setSelectedAuthorPost(lastAuthor ? (lastAuthor as any).post : null);
+      setShowProfileModal(newStack.some((item) => item.type === 'profile'));
+      setShowCreatePostModal(newStack.some((item) => item.type === 'createPost'));
+      setShowAuthModal(newStack.some((item) => item.type === 'auth'));
+      setShowPwaModal(newStack.some((item) => item.type === 'pwa'));
+      setShowFollowersDirectoryModal(newStack.some((item) => item.type === 'followersDirectory'));
 
-    setShowProfileModal(newStack.some((item) => item.type === 'profile'));
-    setShowCreatePostModal(newStack.some((item) => item.type === 'createPost'));
-    setShowAuthModal(newStack.some((item) => item.type === 'auth'));
-    setShowPwaModal(newStack.some((item) => item.type === 'pwa'));
-    setShowFollowersDirectoryModal(newStack.some((item) => item.type === 'followersDirectory'));
+      return newStack;
+    });
   }, []);
 
   // Close top modal via UI "X" / "Back" button - delegates to hierarchical coordinator
@@ -2277,16 +2058,16 @@ const FullApp: React.FC = () => {
     NAV_PRIORITY.MAIN_TAB,
     navHistory.length > 1,
     () => {
-      const prevNav = navHistoryRef.current;
-      if (prevNav.length > 1) {
-        const newNav = [...prevNav];
-        newNav.pop();
-        const prevTab = newNav[newNav.length - 1];
-        navHistoryRef.current = newNav;
-        navIndexRef.current = prevTab;
-        setNavHistory(newNav);
-        setNavIndex(prevTab);
-      }
+      setNavHistory((prevNav) => {
+        if (prevNav.length > 1) {
+          const newNav = [...prevNav];
+          newNav.pop();
+          const prevTab = newNav[newNav.length - 1];
+          setNavIndex(prevTab);
+          return newNav;
+        }
+        return prevNav;
+      });
       return true;
     }
   );
@@ -2397,31 +2178,9 @@ const FullApp: React.FC = () => {
         };
 
     const latestPost = postsRef.current.find((p) => p.id === post.id) || post;
-    const wasAlreadyLiked = isItemLikedByUser(latestPost, effectiveUser);
     const { nextLikedBy } = toggleUserLike(latestPost.likedBy, effectiveUser);
     const nextCount = nextLikedBy.length;
     const nowIso = new Date().toISOString();
-
-    if (!wasAlreadyLiked) {
-      const actorHandle = effectiveUser.nickname?.startsWith('@') ? effectiveUser.nickname : `@${effectiveUser.nickname}`;
-      const actorClean = normalizeUserKey(effectiveUser.nickname) || normalizeUserKey(effectiveUser.id);
-      const authorClean = normalizeUserKey(latestPost.authorNickname);
-      if (authorClean && actorClean && authorClean !== actorClean && actorClean !== 'guest_user' && authorClean !== 'guest_user') {
-        const snippet = (latestPost.content || latestPost.text || '').trim().slice(0, 65);
-        sendUserNotification(authorClean, {
-          id: `notif_like_post_${latestPost.id}_${actorClean}`,
-          type: 'LIKE',
-          title: 'New Like on Your Post',
-          message: snippet
-            ? `${actorHandle} liked your post: "${snippet}${snippet.length >= 65 ? '...' : ''}"`
-            : `${actorHandle} liked your post.`,
-          timestamp: nowIso,
-          isRead: false,
-          postId: latestPost.id,
-          senderNickname: actorHandle,
-        });
-      }
-    }
 
     pendingPostLikeWritesRef.current.set(post.id, {
       likedBy: nextLikedBy,
@@ -2468,7 +2227,7 @@ const FullApp: React.FC = () => {
       .then((txResult) => {
         if (!txResult) {
           // Fallback to full merge write if transaction couldn't run
-          savePostToFirestore(updated).catch((err) => console.warn('Firestore like sync fallback notice:', err));
+          savePostToFirestore(updated).catch((err) => console.error('Error saving like to Firestore:', err));
           pushServerDbSync({ posts: [updated] } as any).catch(() => {});
           return;
         }
@@ -2501,7 +2260,7 @@ const FullApp: React.FC = () => {
         pushServerDbSync({ posts: [syncedPost] } as any).catch(() => {});
       })
       .catch((err) => {
-        console.warn('Firestore like sync fallback notice:', err);
+        console.error('Error saving like to Firestore:', err);
         pushServerDbSync({ posts: [updated] } as any).catch(() => {});
       });
   };
@@ -2571,7 +2330,7 @@ const FullApp: React.FC = () => {
 
     // 4. Save to Firestore (savePostToFirestore strips isBookmarked/isBookmarkedByMe
     // and preserves bookmarkedBy and bookmarks count)
-    savePostToFirestore(updatedPost).catch((err) => console.warn('Firestore bookmark sync notice:', err));
+    savePostToFirestore(updatedPost).catch((err) => console.error(err));
   };
 
   const handleRepost = useCallback((targetPost: Post) => {
@@ -2635,8 +2394,8 @@ const FullApp: React.FC = () => {
       })
     );
 
-    savePostToFirestore(updatedBasePost).catch((err) => console.warn('Firestore repost sync notice:', err));
-    pushServerDbSync({ posts: [updatedBasePost] } as any).catch((err) => console.warn('Server repost sync notice:', err));
+    savePostToFirestore(updatedBasePost).catch((err) => console.error('Error saving reposted base post:', err));
+    pushServerDbSync({ posts: [updatedBasePost] } as any);
   }, [userProfile, selectedPost]);
 
   const handleUndoRepost = useCallback((targetPost: Post) => {
@@ -2693,8 +2452,8 @@ const FullApp: React.FC = () => {
       })
     );
 
-    savePostToFirestore(updatedBasePost).catch((err) => console.warn('Firestore undo repost sync notice:', err));
-    pushServerDbSync({ posts: [updatedBasePost] } as any).catch((err) => console.warn('Server undo repost sync notice:', err));
+    savePostToFirestore(updatedBasePost).catch((err) => console.error('Error updating base post on undo repost:', err));
+    pushServerDbSync({ posts: [updatedBasePost] } as any);
   }, [userProfile, selectedPost]);
 
   const handleQuotePost = useCallback((targetPost: Post, caption: string) => {
@@ -2731,7 +2490,6 @@ const FullApp: React.FC = () => {
 
     const quotePost: Post = {
       id: `quote_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      authorId: userProfile.id,
       authorNickname: myNick,
       authorAvatarKey: userProfile.avatarKey || 'caduceus',
       authorAvatarUrl: userProfile.avatarUrl,
@@ -2776,14 +2534,14 @@ const FullApp: React.FC = () => {
       })
     );
 
-    savePostToFirestore(updatedBasePost).catch((err) => console.warn('Firestore quote base post sync notice:', err));
-    savePostToFirestore(quotePost).catch((err) => console.warn('Firestore quote post sync notice:', err));
-    pushServerDbSync({ posts: [updatedBasePost, quotePost] } as any).catch((err) => console.warn('Server quote post sync notice:', err));
+    savePostToFirestore(updatedBasePost).catch((err) => console.error('Error saving quoted base post:', err));
+    savePostToFirestore(quotePost).catch((err) => console.error('Error saving new quote post:', err));
+    pushServerDbSync({ posts: [updatedBasePost, quotePost] } as any);
   }, [userProfile, selectedPost]);
 
   const handleDeletePost = (postId: string) => {
     markPostPermanentlyDeleted(postId);
-    deletePostFromFirestore(postId).catch((err) => console.warn('Firestore delete post sync notice:', err));
+    deletePostFromFirestore(postId).catch((err) => console.error('Error deleting post from Firestore:', err));
     const updatedPosts = posts.filter((p) => p.id !== postId && p.repostedPostId !== postId && p.quotedPostId !== postId);
     const updatedComments = comments.filter((c) => c.postId !== postId);
     setPosts(updatedPosts);
@@ -2792,12 +2550,16 @@ const FullApp: React.FC = () => {
       localStorage.setItem('fuhsi_posts_db', JSON.stringify(updatedPosts));
       localStorage.setItem('fuhsi_comments_db', JSON.stringify(updatedComments));
     } catch (e) {
-      console.warn('Local storage delete post notice:', e);
+      console.error(e);
     }
     pushServerDbSync({
       deletedPostIds: [postId],
+      posts: updatedPosts,
+      replacePosts: true,
+      comments: updatedComments,
+      replaceComments: true,
     }).catch((err) =>
-      console.warn('Server delete post sync notice:', err)
+      console.error('Error syncing post deletion to server db:', err)
     );
 
     if (selectedPost && selectedPost.id === postId) {
@@ -2812,7 +2574,6 @@ const FullApp: React.FC = () => {
     const cleanContent = newContent.trim();
     if (!cleanContent) return;
     const nowIso = new Date().toISOString();
-    let editedPostObj: Post | null = null;
 
     const updatedPosts = posts.map((p) => {
       if (p.id === postId) {
@@ -2823,8 +2584,7 @@ const FullApp: React.FC = () => {
           updatedAt: nowIso,
           isEdited: true,
         };
-        editedPostObj = updated;
-        savePostToFirestore(updated).catch((err) => console.warn('Firestore edit post sync notice:', err));
+        savePostToFirestore(updated).catch((err) => console.error('Error saving edited post to Firestore:', err));
         return updated;
       }
       return p;
@@ -2834,14 +2594,12 @@ const FullApp: React.FC = () => {
     try {
       localStorage.setItem('fuhsi_posts_db', JSON.stringify(updatedPosts));
     } catch (e) {
-      console.warn('Local storage edit post notice:', e);
+      console.error(e);
     }
 
-    if (editedPostObj) {
-      pushServerDbSync({ posts: [editedPostObj] }).catch((err) => {
-        console.warn('Server edit post sync notice:', err);
-      });
-    }
+    pushServerDbSync({ posts: updatedPosts, replacePosts: true }).catch((err) => {
+      console.error('Error pushing edited post to server:', err);
+    });
 
     setModalStack((prevStack) =>
       prevStack.map((item) => {
@@ -2878,9 +2636,9 @@ const FullApp: React.FC = () => {
     childReplies.forEach((r) => markCommentPermanentlyDeleted(r.id));
 
     // Delete from Firestore
-    deleteCommentFromFirestore(commentId).catch((err) => console.warn('Firestore delete comment notice:', err));
+    deleteCommentFromFirestore(commentId).catch((err) => console.error('Error deleting comment from Firestore:', err));
     childReplies.forEach((r) => {
-      deleteCommentFromFirestore(r.id).catch((err) => console.warn('Firestore delete reply notice:', err));
+      deleteCommentFromFirestore(r.id).catch((err) => console.error('Error deleting reply from Firestore:', err));
     });
 
     // 2. Updated comments list (removes target comment and its direct child replies)
@@ -2907,7 +2665,7 @@ const FullApp: React.FC = () => {
     // Update only commentsCount on target post in Firestore so concurrent likes are preserved
     if (targetPostId) {
       updatePostCommentsCountInFirestore(targetPostId, targetTopLevelCount).catch((err) =>
-        console.warn('Firestore commentsCount sync notice:', err)
+        console.error('Error updating post commentsCount in Firestore:', err)
       );
     }
 
@@ -2942,14 +2700,18 @@ const FullApp: React.FC = () => {
       localStorage.setItem('fuhsi_comments_db', JSON.stringify(updatedComments));
       localStorage.setItem('fuhsi_posts_db', JSON.stringify(updatedPosts));
     } catch (e) {
-      console.warn('Local storage delete comment notice:', e);
+      console.error(e);
     }
 
-    // 6. Push incremental deletedCommentIds to server database
+    // 6. Push sync to server database with replace flags so deleted comments do not resurrect
     pushServerDbSync({
+      comments: updatedComments,
+      replaceComments: true,
       deletedCommentIds: [commentId, ...childReplies.map((r) => r.id)],
+      posts: updatedPosts,
+      replacePosts: true,
     }).catch((err) =>
-      console.warn('Server delete comment sync notice:', err)
+      console.error('Error syncing comment deletion to server db:', err)
     );
 
     // 7. Recalculate engagement points dynamically for current user and all users
@@ -2975,7 +2737,6 @@ const FullApp: React.FC = () => {
   const handleVotePoll = (post: Post, optionId: string) => {
     const currentNickname = (userProfile?.nickname || 'guest').toLowerCase();
 
-    let updatedPollPostForSync: Post | null = null;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id === post.id) {
@@ -3020,18 +2781,13 @@ const FullApp: React.FC = () => {
             pollVotesA: votesA,
             pollVotesB: votesB,
           };
-          updatedPollPostForSync = updatedPost;
+          savePostToFirestore(updatedPost).catch((err) => console.error(err));
+          pushServerDbSync({ posts: [updatedPost] } as any).catch(console.error);
           return updatedPost;
         }
         return p;
       })
     );
-    setTimeout(() => {
-      if (updatedPollPostForSync) {
-        savePostToFirestore(updatedPollPostForSync).catch((err) => console.warn('Firestore poll vote sync notice:', err));
-        pushServerDbSync({ posts: [updatedPollPostForSync] } as any).catch((err) => console.warn('Server poll vote sync notice:', err));
-      }
-    }, 0);
   };
 
   const handleReportPost = (post: Post, reason: string) => {
@@ -3047,7 +2803,7 @@ const FullApp: React.FC = () => {
     setPosts((prev) =>
       prev.map((p) => (p.id === post.id ? { ...p, isFlagged: true, flagReason: reason } : p))
     );
-    pushServerDbSync({ reports: [newReport] } as any).catch((err) => console.warn('Server report sync notice:', err));
+    pushServerDbSync({ reports: [newReport] } as any).catch(console.error);
   };
 
   const handleCreatePost = (data: {
@@ -3083,7 +2839,6 @@ const FullApp: React.FC = () => {
 
     const newPost: Post = {
       id: `post_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      authorId: userProfile.id,
       authorNickname: userProfile.nickname,
       authorBadgeType: userProfile.badgeType,
       authorBadgeTitle: userProfile.badgeTitle,
@@ -3122,8 +2877,8 @@ const FullApp: React.FC = () => {
     const calculatedPoints = calculateUserPoints(userProfile.nickname, userProfile, [newPost, ...posts], comments, reports);
     newPost.authorPoints = calculatedPoints;
 
-    savePostToFirestore(newPost).catch((err) => console.warn('Firestore post save notice:', err));
-    pushServerDbSync({ posts: [newPost] } as any).catch((err) => console.warn('Server post sync notice:', err));
+    savePostToFirestore(newPost).catch((err) => console.error('Error saving post to Firestore:', err));
+    pushServerDbSync({ posts: [newPost] } as any).catch(console.error);
 
     setPosts((prev) => [newPost, ...prev]);
     // Recalculate exact points dynamically
@@ -3149,7 +2904,6 @@ const FullApp: React.FC = () => {
     const newComment: Comment = {
       id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       postId,
-      authorId: userProfile.id,
       authorNickname,
       authorBadgeType: userProfile.badgeType,
       authorBadgeTitle: userProfile.badgeTitle,
@@ -3214,55 +2968,14 @@ const FullApp: React.FC = () => {
     );
 
     // Persist comment and update ONLY commentsCount on post in Firestore (never overwrite concurrent likes)
-    saveCommentToFirestore(newComment).catch((err) => console.warn('Firestore comment save notice:', err));
+    saveCommentToFirestore(newComment).catch((err) => console.error('Error saving comment to Firestore:', err));
     updatePostCommentsCountInFirestore(postId, targetTopLevelCount).catch((err) =>
-      console.warn('Firestore post commentsCount sync notice:', err)
+      console.error('Error updating post commentsCount in Firestore:', err)
     );
     pushServerDbSync({
       comments: [newComment],
       postCommentCount: { postId, commentsCount: targetTopLevelCount },
-    } as any).catch((err) => console.warn('Server comment sync notice:', err));
-
-    // Send cross-device COMMENT/REPLY notifications to post author and parent comment author
-    try {
-      const targetPost = (postsRef.current || []).find((p) => p.id === postId);
-      const actorClean = normalizeUserKey(authorNickname);
-      const postAuthorClean = normalizeUserKey(targetPost?.authorNickname);
-      const replyTargetClean = normalizeUserKey(replyToNickname);
-      const preview = cleanText ? cleanText.slice(0, 75) : 'Shared an image';
-
-      if (postAuthorClean && actorClean && postAuthorClean !== actorClean && postAuthorClean !== 'guest_user') {
-        sendUserNotification(postAuthorClean, {
-          id: `notif_comment_${newComment.id}`,
-          type: 'COMMENT',
-          title: parentId ? 'New Reply on Your Post' : 'New Comment on Your Post',
-          message: `${authorNickname} ${parentId ? 'replied' : 'commented'}: "${preview}${cleanText.length > 75 ? '...' : ''}"`,
-          timestamp: nowIso,
-          isRead: false,
-          postId,
-          senderNickname: authorNickname,
-        });
-      }
-
-      if (
-        replyTargetClean &&
-        actorClean &&
-        replyTargetClean !== actorClean &&
-        replyTargetClean !== postAuthorClean &&
-        replyTargetClean !== 'guest_user'
-      ) {
-        sendUserNotification(replyTargetClean, {
-          id: `notif_reply_${newComment.id}_${replyTargetClean}`,
-          type: 'COMMENT',
-          title: 'New Reply to Your Comment',
-          message: `${authorNickname} replied to your comment: "${preview}${cleanText.length > 75 ? '...' : ''}"`,
-          timestamp: nowIso,
-          isRead: false,
-          postId,
-          senderNickname: authorNickname,
-        });
-      }
-    } catch (e) {}
+    } as any).catch((err) => console.error('Error syncing comment to server db:', err));
 
     // Recalculate exact points dynamically for current user and all users
     if (userProfile?.nickname) {
@@ -3297,31 +3010,9 @@ const FullApp: React.FC = () => {
     const latestComment = (commentsRef.current || []).find((c) => c.id === commentId);
     if (!latestComment) return;
 
-    const wasAlreadyLiked = isItemLikedByUser(latestComment, effectiveUser);
     const { nextLikedBy } = toggleUserLike(latestComment.likedBy, effectiveUser);
     const nextCount = nextLikedBy.length;
     const nowIso = new Date().toISOString();
-
-    if (!wasAlreadyLiked) {
-      const actorHandle = effectiveUser.nickname?.startsWith('@') ? effectiveUser.nickname : `@${effectiveUser.nickname}`;
-      const actorClean = normalizeUserKey(effectiveUser.nickname) || normalizeUserKey(effectiveUser.id);
-      const authorClean = normalizeUserKey(latestComment.authorNickname);
-      if (authorClean && actorClean && authorClean !== actorClean && actorClean !== 'guest_user' && authorClean !== 'guest_user') {
-        const snippet = (latestComment.content || '').trim().slice(0, 65);
-        sendUserNotification(authorClean, {
-          id: `notif_like_comment_${commentId}_${actorClean}`,
-          type: 'LIKE',
-          title: 'New Like on Your Comment',
-          message: snippet
-            ? `${actorHandle} liked your comment: "${snippet}${snippet.length >= 65 ? '...' : ''}"`
-            : `${actorHandle} liked your comment.`,
-          timestamp: nowIso,
-          isRead: false,
-          postId: latestComment.postId,
-          senderNickname: actorHandle,
-        });
-      }
-    }
 
     pendingCommentLikeWritesRef.current.set(commentId, {
       likedBy: nextLikedBy,
@@ -3353,7 +3044,7 @@ const FullApp: React.FC = () => {
     toggleCommentLikeInFirestore(commentId, userKey, userAliases, latestComment.likedBy)
       .then((txResult) => {
         if (!txResult) {
-          saveCommentToFirestore(optimisticUpdated).catch((err) => console.warn('Firestore comment like sync fallback notice:', err));
+          saveCommentToFirestore(optimisticUpdated).catch((err) => console.error('Error saving comment like to Firestore:', err));
           pushServerDbSync({ comments: [optimisticUpdated] } as any).catch(() => {});
           return;
         }
@@ -3380,24 +3071,17 @@ const FullApp: React.FC = () => {
         pushServerDbSync({ comments: [syncedComment] } as any).catch(() => {});
       })
       .catch((err) => {
-        console.warn('Firestore comment like sync fallback notice:', err);
+        console.error('Error saving comment like to Firestore:', err);
         pushServerDbSync({ comments: [optimisticUpdated] } as any).catch(() => {});
       });
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
     try {
-      await authFetch('/api/auth/logout', { method: 'POST' });
-    } catch {}
-    clearAllClientAuthCaches();
-    clearSessionToken();
-    try {
-      if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-        window.history.replaceState({}, '', '/');
-      } else if (typeof window !== 'undefined' && (window.location.hash || window.location.search)) {
-        window.history.replaceState({}, '', '/');
-      }
-    } catch {}
+      localStorage.removeItem('fuhsi_active_user');
+    } catch (e) {
+      console.error(e);
+    }
     setUserProfile(EMPTY_USER_PROFILE);
     setIsLoggedIn(false);
     setShowProfileModal(false);
@@ -3559,13 +3243,15 @@ const FullApp: React.FC = () => {
 
     // 2. Persist directly to Cloud Firestore
     saveMarketplaceApprovedToFirestore(newItem).catch((err) =>
-      console.warn('Firestore marketplace item sync notice:', err)
+      console.error('Error saving new marketplace item to Firestore:', err)
     );
 
     // 3. Sync to central server db
-    pushServerDbSync({ marketplaceItems: [newItem] }).catch((err) => {
-      console.warn('Server marketplace item sync notice:', err);
-    });
+    try {
+      pushServerDbSync({ marketplaceItems: [newItem] });
+    } catch (e) {
+      console.error('Error syncing new marketplace item to server:', e);
+    }
 
     // 4. Notify components and listeners
     if (typeof window !== 'undefined') {
@@ -3574,28 +3260,21 @@ const FullApp: React.FC = () => {
   };
 
   const handleRecordDmBuyIntent = (itemId: string) => {
-    let updatedItemToSync: MarketplaceItem | null = null;
     setMarketplaceItems((prev) =>
       prev.map((item) => {
         if (item.id === itemId) {
           const updated = { ...item, buyerDmIntentsCount: (item.buyerDmIntentsCount || 0) + 1, updatedAt: new Date().toISOString() };
-          updatedItemToSync = updated;
+          saveMarketplaceApprovedToFirestore(updated).catch(console.error);
+          pushServerDbSync({ marketplaceItems: [updated] } as any).catch(console.error);
           return updated;
         }
         return item;
       })
     );
-    setTimeout(() => {
-      if (updatedItemToSync) {
-        saveMarketplaceApprovedToFirestore(updatedItemToSync).catch((err) => console.warn('Firestore DM buy intent sync notice:', err));
-        pushServerDbSync({ marketplaceItems: [updatedItemToSync] } as any).catch((err) => console.warn('Server DM buy intent sync notice:', err));
-      }
-    }, 0);
   };
 
   const handleMarkAsSold = (itemId: string, ratingStars: number, ratingTag: string) => {
     const nowIso = new Date().toISOString();
-    let updatedSoldItem: MarketplaceItem | null = null;
     setMarketplaceItems((prev) =>
       prev.map((item) => {
         if (item.id === itemId) {
@@ -3607,18 +3286,13 @@ const FullApp: React.FC = () => {
             sellerRatingTag: ratingTag,
             updatedAt: nowIso,
           };
-          updatedSoldItem = updated;
+          saveMarketplaceApprovedToFirestore(updated).catch((err) => console.error(err));
+          pushServerDbSync({ marketplaceItems: [updated] } as any).catch(console.error);
           return updated;
         }
         return item;
       })
     );
-    setTimeout(() => {
-      if (updatedSoldItem) {
-        saveMarketplaceApprovedToFirestore(updatedSoldItem).catch((err) => console.warn('Firestore mark sold sync notice:', err));
-        pushServerDbSync({ marketplaceItems: [updatedSoldItem] } as any).catch((err) => console.warn('Server mark sold sync notice:', err));
-      }
-    }, 0);
   };
 
   const handleUpdateMarketplaceItem = async (updatedItem: MarketplaceItem) => {
@@ -3645,12 +3319,14 @@ const FullApp: React.FC = () => {
     });
 
     saveMarketplaceApprovedToFirestore(itemToSave).catch((err) =>
-      console.warn('Firestore update marketplace item notice:', err)
+      console.error('Error saving updated marketplace item to Firestore:', err)
     );
 
-    pushServerDbSync({ marketplaceItems: [itemToSave] } as any).catch((err) => {
-      console.warn('Server update marketplace item notice:', err);
-    });
+    try {
+      pushServerDbSync({ marketplaceItems: [itemToSave] } as any);
+    } catch (e) {
+      console.error('Error syncing updated marketplace item to server:', e);
+    }
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('fuhsi_marketplace_updated'));
@@ -3672,8 +3348,8 @@ const FullApp: React.FC = () => {
       sessionStorage.setItem(sessionKey, String(now));
     } catch (e) {}
 
-    let targetItem: MarketplaceItem | null = null;
     setMarketplaceItems((prev) => {
+      let targetItem: MarketplaceItem | null = null;
       const next = prev.map((item) => {
         if (item.id === itemId) {
           const currentCount = typeof item.viewCount === 'number' && !isNaN(item.viewCount) ? item.viewCount : 0;
@@ -3692,15 +3368,13 @@ const FullApp: React.FC = () => {
           localStorage.setItem('fuhsi_marketplace_approved_db', JSON.stringify(next));
           localStorage.setItem('fuhsi_marketplace_db', JSON.stringify(next));
         } catch (e) {}
+        saveMarketplaceApprovedToFirestore(targetItem).catch(console.error);
+        try {
+          pushServerDbSync({ marketplaceItems: [targetItem] } as any);
+        } catch (e) {}
       }
       return next;
     });
-    setTimeout(() => {
-      if (targetItem) {
-        saveMarketplaceApprovedToFirestore(targetItem).catch((err) => console.warn('Firestore item view sync notice:', err));
-        pushServerDbSync({ marketplaceItems: [targetItem] } as any).catch(() => {});
-      }
-    }, 0);
   };
 
   const handleAdminQueryMarketplaceItem = async (itemId: string, queryMessage: string) => {
@@ -3725,8 +3399,10 @@ const FullApp: React.FC = () => {
       return next;
     });
 
-    saveMarketplaceApprovedToFirestore(updatedItem).catch((err) => console.warn('Firestore admin query item notice:', err));
-    pushServerDbSync({ marketplaceItems: [updatedItem] } as any).catch(() => {});
+    saveMarketplaceApprovedToFirestore(updatedItem).catch(console.error);
+    try {
+      pushServerDbSync({ marketplaceItems: [updatedItem] } as any);
+    } catch (e) {}
 
     // Deliver simple notification directly to seller (no Chat, no Campus Administration branding)
     try {
@@ -3792,7 +3468,7 @@ const FullApp: React.FC = () => {
     }
 
     // Instantly save pending status to Firestore
-    saveUserToFirestore(updatedUser).catch((err) => console.warn('Firestore verification status notice:', err));
+    saveUserToFirestore(updatedUser).catch((err) => console.error('Error saving user verification status to Firestore:', err));
 
     const newReq: VerificationRequest = {
       id: `verif_req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -3894,8 +3570,6 @@ const FullApp: React.FC = () => {
     } catch (e) {}
 
     // 1. Update verification requests list
-    let approvedVerifToSync: VerificationRequest | null = null;
-    let updatedVerifListToSync: VerificationRequest[] | null = null;
     setVerificationRequests((prev) => {
       let matched = false;
       const updatedList = prev.map((v) => {
@@ -3911,7 +3585,9 @@ const FullApp: React.FC = () => {
             assignedBadgeTitle: assignedTitle,
             timestamp: nowIso,
           };
-          approvedVerifToSync = approvedReq;
+          saveVerificationRequestToFirestore(approvedReq).catch((err) =>
+            console.error('Error saving approved verification to Firestore:', err)
+          );
           return approvedReq;
         }
         return v;
@@ -3930,27 +3606,17 @@ const FullApp: React.FC = () => {
           assignedBadgeTitle: assignedTitle,
         };
         updatedList.unshift(newApprovedReq);
-        approvedVerifToSync = newApprovedReq;
+        saveVerificationRequestToFirestore(newApprovedReq).catch((err) =>
+          console.error('Error saving new approved verification to Firestore:', err)
+        );
       }
 
-      updatedVerifListToSync = updatedList;
       try {
         localStorage.setItem('fuhsi_verifications_db', JSON.stringify(updatedList));
+        pushServerDbSync({ verificationRequests: updatedList });
       } catch (e) {}
       return updatedList;
     });
-    setTimeout(() => {
-      if (approvedVerifToSync) {
-        saveVerificationRequestToFirestore(approvedVerifToSync).catch((err) =>
-          console.warn('Firestore verification approve sync notice:', err)
-        );
-      }
-      if (updatedVerifListToSync) {
-        pushServerDbSync({ verificationRequests: updatedVerifListToSync }).catch((err) =>
-          console.warn('Server verification approve sync notice:', err)
-        );
-      }
-    }, 0);
 
     // 2. Update active user profile if matching
     if (
@@ -3968,7 +3634,7 @@ const FullApp: React.FC = () => {
         updatedAt: nowIso,
       };
       setUserProfile(updated);
-      saveUserToFirestore(updated).catch((err) => console.warn('Firestore verification user update notice:', err));
+      saveUserToFirestore(updated).catch((err) => console.error(err));
       try {
         localStorage.setItem('fuhsi_active_user', JSON.stringify(updated));
       } catch (e) {}
@@ -3991,7 +3657,7 @@ const FullApp: React.FC = () => {
             badgeTitle: assignedTitle,
             updatedAt: nowIso,
           };
-          saveUserToFirestore(updatedUserRecord).catch((err) => console.warn('Firestore user record sync notice:', err));
+          saveUserToFirestore(updatedUserRecord).catch((err) => console.error(err));
           return updatedUserRecord;
         }
         return u;
@@ -4007,17 +3673,16 @@ const FullApp: React.FC = () => {
           updatedAt: nowIso,
         };
         usersList.push(newUserRecord);
-        saveUserToFirestore(newUserRecord).catch((err) => console.warn('Firestore new user record sync notice:', err));
+        saveUserToFirestore(newUserRecord).catch((err) => console.error(err));
       }
       localStorage.setItem('fuhsi_users_db', JSON.stringify(usersList));
       setNotifTrigger((prev) => prev + 1);
       pushServerDbSync({ users: usersList });
     } catch (e) {
-      console.warn('Local user verification update notice:', e);
+      console.error(e);
     }
 
     // 4. Update all posts in state, localStorage & Firestore
-    const updatedPostsToSync: Post[] = [];
     setPosts((prevPosts) => {
       const updatedPosts = prevPosts.map((p) => {
         const pNick = (p.authorNickname || '').toLowerCase().replace(/^@/, '');
@@ -4029,7 +3694,7 @@ const FullApp: React.FC = () => {
             authorBadgeTitle: assignedTitle,
             authorIsVerified: true,
           };
-          updatedPostsToSync.push(updatedPost);
+          savePostToFirestore(updatedPost).catch((err) => console.error(err));
           return updatedPost;
         }
         return p;
@@ -4039,12 +3704,8 @@ const FullApp: React.FC = () => {
       } catch (e) {}
       return updatedPosts;
     });
-    setTimeout(() => {
-      updatedPostsToSync.forEach((p) => savePostToFirestore(p).catch((err) => console.warn('Firestore post badge sync notice:', err)));
-    }, 0);
 
     // 5. Update all comments in state, localStorage & Firestore
-    const updatedCommentsToSync: Comment[] = [];
     setComments((prevComments) => {
       const updatedComments = prevComments.map((c) => {
         const cNick = (c.authorNickname || '').toLowerCase().replace(/^@/, '');
@@ -4056,7 +3717,7 @@ const FullApp: React.FC = () => {
             authorBadgeType: badgeType,
             authorBadgeTitle: assignedTitle,
           };
-          updatedCommentsToSync.push(updatedComment);
+          saveCommentToFirestore(updatedComment).catch((err) => console.error(err));
           return updatedComment;
         }
         return c;
@@ -4066,9 +3727,6 @@ const FullApp: React.FC = () => {
       } catch (e) {}
       return updatedComments;
     });
-    setTimeout(() => {
-      updatedCommentsToSync.forEach((c) => saveCommentToFirestore(c).catch((err) => console.warn('Firestore comment badge sync notice:', err)));
-    }, 0);
 
     // 6. Broadcast badge update event
     if (typeof window !== 'undefined') {
@@ -4104,8 +3762,6 @@ const FullApp: React.FC = () => {
     const nowIso = new Date().toISOString();
 
     // 1. Update verification requests list
-    const revokedVerifsToSync: VerificationRequest[] = [];
-    let revokedVerifListToSync: VerificationRequest[] | null = null;
     setVerificationRequests((prev) => {
       const updatedList = prev.map((v) => {
         const isMatch =
@@ -4120,29 +3776,19 @@ const FullApp: React.FC = () => {
             assignedBadgeTitle: '',
             timestamp: nowIso,
           };
-          revokedVerifsToSync.push(revokedReq);
+          saveVerificationRequestToFirestore(revokedReq).catch((err) =>
+            console.error('Error revoking verification in Firestore:', err)
+          );
           return revokedReq;
         }
         return v;
       });
-      revokedVerifListToSync = updatedList;
       try {
         localStorage.setItem('fuhsi_verifications_db', JSON.stringify(updatedList));
+        pushServerDbSync({ verificationRequests: updatedList });
       } catch (e) {}
       return updatedList;
     });
-    setTimeout(() => {
-      revokedVerifsToSync.forEach((revokedReq) => {
-        saveVerificationRequestToFirestore(revokedReq).catch((err) =>
-          console.warn('Firestore verification revoke sync notice:', err)
-        );
-      });
-      if (revokedVerifListToSync) {
-        pushServerDbSync({ verificationRequests: revokedVerifListToSync }).catch((err) =>
-          console.warn('Server verification revoke sync notice:', err)
-        );
-      }
-    }, 0);
 
     // 2. Update active user profile if matching
     if (
@@ -4160,7 +3806,7 @@ const FullApp: React.FC = () => {
         updatedAt: nowIso,
       };
       setUserProfile(updatedUser);
-      saveUserToFirestore(updatedUser).catch((err) => console.warn('Firestore revoke user update notice:', err));
+      saveUserToFirestore(updatedUser).catch((err) => console.error(err));
       try {
         localStorage.setItem('fuhsi_active_user', JSON.stringify(updatedUser));
       } catch (e) {}
@@ -4181,7 +3827,7 @@ const FullApp: React.FC = () => {
             badgeTitle: '',
             updatedAt: new Date().toISOString(),
           };
-          saveUserToFirestore(updatedRecord).catch((err) => console.warn('Firestore revoke record sync notice:', err));
+          saveUserToFirestore(updatedRecord).catch((err) => console.error(err));
           return updatedRecord;
         }
         return u;
@@ -4190,11 +3836,10 @@ const FullApp: React.FC = () => {
       setNotifTrigger((prev) => prev + 1);
       pushServerDbSync({ users: usersList });
     } catch (e) {
-      console.warn('Local user revoke update notice:', e);
+      console.error(e);
     }
 
     // 4. Update all posts by user in state, localStorage & Firestore
-    const revokedPostsToSync: Post[] = [];
     setPosts((prevPosts) => {
       const updatedPosts = prevPosts.map((p) => {
         const pNick = (p.authorNickname || '').toLowerCase().replace(/^@/, '');
@@ -4206,7 +3851,7 @@ const FullApp: React.FC = () => {
             authorBadgeTitle: '',
             authorIsVerified: false,
           };
-          revokedPostsToSync.push(updatedPost);
+          savePostToFirestore(updatedPost).catch((err) => console.error(err));
           return updatedPost;
         }
         return p;
@@ -4216,12 +3861,8 @@ const FullApp: React.FC = () => {
       } catch (e) {}
       return updatedPosts;
     });
-    setTimeout(() => {
-      revokedPostsToSync.forEach((p) => savePostToFirestore(p).catch((err) => console.warn('Firestore post revoke sync notice:', err)));
-    }, 0);
 
     // 5. Update all comments by user in state, localStorage & Firestore
-    const revokedCommentsToSync: Comment[] = [];
     setComments((prevComments) => {
       const updatedComments = prevComments.map((c) => {
         const cNick = (c.authorNickname || '').toLowerCase().replace(/^@/, '');
@@ -4233,7 +3874,7 @@ const FullApp: React.FC = () => {
             authorBadgeType: 'NONE' as const,
             authorBadgeTitle: '',
           };
-          revokedCommentsToSync.push(updatedComment);
+          saveCommentToFirestore(updatedComment).catch((err) => console.error(err));
           return updatedComment;
         }
         return c;
@@ -4243,9 +3884,6 @@ const FullApp: React.FC = () => {
       } catch (e) {}
       return updatedComments;
     });
-    setTimeout(() => {
-      revokedCommentsToSync.forEach((c) => saveCommentToFirestore(c).catch((err) => console.warn('Firestore comment revoke sync notice:', err)));
-    }, 0);
 
     // 6. Broadcast badge update event
     if (typeof window !== 'undefined') {
@@ -4284,8 +3922,6 @@ const FullApp: React.FC = () => {
     const cleanTarget = targetApplicantNick.toLowerCase().replace(/^@/, '');
 
     // 1. Update verification requests list
-    const declinedVerifsToSync: VerificationRequest[] = [];
-    let declinedVerifListToSync: VerificationRequest[] | null = null;
     setVerificationRequests((prev) => {
       const updatedList = prev.map((v) => {
         const isMatch =
@@ -4299,33 +3935,24 @@ const FullApp: React.FC = () => {
             assignedBadgeType: 'NONE',
             assignedBadgeTitle: '',
           };
-          declinedVerifsToSync.push(declinedReq);
+          saveVerificationRequestToFirestore(declinedReq).catch((err) =>
+            console.error('Error saving declined verification to Firestore:', err)
+          );
           return declinedReq;
         }
         return v;
       });
-      declinedVerifListToSync = updatedList;
       try {
         localStorage.setItem('fuhsi_verifications_db', JSON.stringify(updatedList));
+        pushServerDbSync({ verificationRequests: updatedList });
       } catch (e) {}
       return updatedList;
     });
-    setTimeout(() => {
-      declinedVerifsToSync.forEach((declinedReq) => {
-        saveVerificationRequestToFirestore(declinedReq).catch((err) =>
-          console.warn('Firestore verification decline sync notice:', err)
-        );
-      });
-      if (declinedVerifListToSync) {
-        pushServerDbSync({ verificationRequests: declinedVerifListToSync }).catch((err) =>
-          console.warn('Server verification decline sync notice:', err)
-        );
-      }
-    }, 0);
 
-    // 2. Send notification to applicant (Firestore + Server DB + local)
+    // 2. Send notification to applicant
     try {
-      const declineNotif: CampusNotification = {
+      const notifKey = `fuhsi_user_notifications_${cleanTarget}`;
+      const declineNotif = {
         id: `verif_dec_${Date.now()}`,
         type: 'ADMIN',
         title: 'Verification Request Declined',
@@ -4333,36 +3960,34 @@ const FullApp: React.FC = () => {
         timestamp: new Date().toISOString(),
         isRead: false,
       };
-      sendUserNotification(cleanTarget, declineNotif);
+      let existingNotifs = [];
+      const storedNotifs = localStorage.getItem(notifKey);
+      if (storedNotifs) existingNotifs = JSON.parse(storedNotifs);
+      const updatedNotifs = [declineNotif, ...existingNotifs];
+      localStorage.setItem(notifKey, JSON.stringify(updatedNotifs));
+      pushServerDbSync({ notifications: { [cleanTarget]: updatedNotifs } } as any).catch(() => {});
     } catch (e) {}
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('fuhsi_verifications_updated', { detail: { nickname: targetApplicantNick } }));
+      window.dispatchEvent(new CustomEvent('fuhsi_notification_received', { detail: { targetNickname: targetApplicantNick } }));
     }
   };
 
   // Handler for Admin permanently deleting a verification record (from Revoked or Declined)
   const handleDeleteVerification = async (reqId: string) => {
-    let remainingVerifList: VerificationRequest[] | null = null;
     setVerificationRequests((prev) => {
       const updated = prev.filter((r) => r.id !== reqId);
-      remainingVerifList = updated;
       try {
         localStorage.setItem('fuhsi_verifications_db', JSON.stringify(updated));
+        pushServerDbSync({ verificationRequests: updated });
       } catch (e) {}
       return updated;
     });
-    setTimeout(() => {
-      if (remainingVerifList) {
-        pushServerDbSync({ verificationRequests: remainingVerifList }).catch((err) =>
-          console.warn('Server verification delete sync notice:', err)
-        );
-      }
-    }, 0);
     try {
       await deleteVerificationRequestFromFirestore(reqId);
     } catch (err) {
-      console.warn('Firestore verification delete notice:', err);
+      console.error('Error permanently deleting verification request from Firestore:', err);
     }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('fuhsi_verifications_updated', { detail: { requestId: reqId } }));
@@ -4401,7 +4026,7 @@ const FullApp: React.FC = () => {
       }
     } catch (e) {}
 
-    let updatedApproved: MarketplaceItem[] | null = null;
+    let updatedApproved: MarketplaceItem[] = [];
     setMarketplaceItems((prev) => {
       const updated = prev.filter((i) => i.id !== id);
       updatedApproved = updated;
@@ -4412,7 +4037,7 @@ const FullApp: React.FC = () => {
       return updated;
     });
 
-    let updatedPendingList: MarketplaceItem[] | null = null;
+    let updatedPendingList: MarketplaceItem[] = [];
     setPendingMarketplaceItems((prev) => {
       const updatedPending = prev.filter((i) => i.id !== id);
       updatedPendingList = updatedPending;
@@ -4423,18 +4048,16 @@ const FullApp: React.FC = () => {
       return updatedPending;
     });
 
-    // Sync to Server DB (replace flag ensures server purges it immediately after updaters run)
-    setTimeout(() => {
-      pushServerDbSync({
-        marketplaceItems: updatedApproved ?? marketplaceItems.filter((i) => i.id !== id),
-        replaceMarketplaceItems: true,
-        pendingMarketplaceItems: updatedPendingList ?? pendingMarketplaceItems.filter((i) => i.id !== id),
-        replacePendingMarketplaceItems: true,
-      } as any).catch((err) => console.warn('Server marketplace delete sync notice:', err));
-    }, 0);
+    // Sync to Server DB (replace flag ensures server purges it immediately)
+    pushServerDbSync({
+      marketplaceItems: updatedApproved,
+      replaceMarketplaceItems: true,
+      pendingMarketplaceItems: updatedPendingList,
+      replacePendingMarketplaceItems: true,
+    } as any);
 
     // Permanently remove from Cloud Firestore (both approved & pending collections)
-    deleteMarketplaceApprovedFromFirestore(id).catch((err) => console.warn('Firestore marketplace delete notice:', err));
+    deleteMarketplaceApprovedFromFirestore(id).catch((err) => console.error('Error deleting marketplace item from Firestore:', err));
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('fuhsi_marketplace_item_deleted', { detail: id }));
@@ -4457,26 +4080,21 @@ const FullApp: React.FC = () => {
 
     const rawNick = nickname.trim();
     const lowerNick = rawNick.toLowerCase();
-    const cleanCheck = lowerNick.replace(/^@+/, '');
-    if (
-      lowerNick.includes('anonymous') ||
-      lowerNick.includes('anon') ||
-      (!isModulaAccount(userProfile) &&
-        ['modular', 'modula', 'admin', 'administrator', 'superadmin', 'usr_admin_modula'].includes(cleanCheck))
-    ) {
-      return 'Error: That username is reserved or not permitted. Please choose a unique student handle.';
+    if (lowerNick.includes('anonymous') || lowerNick.includes('anon')) {
+      return 'Error: Nicknames containing "Anonymous" or "Anon" are forbidden. Please choose a unique student handle.';
     }
 
     const formattedNick = rawNick.startsWith('@') ? rawNick : `@${rawNick}`;
 
-    const cleanNewNick = normalizeNicknameHandle(formattedNick);
-    const currentNickClean = normalizeNicknameHandle(userProfile.nickname);
+    // Verify nickname is not already used by another account
+    const cleanNewNick = formattedNick.toLowerCase().replace(/^@/, '');
+    const currentNickClean = (userProfile.nickname || '').toLowerCase().replace(/^@/, '');
     if (cleanNewNick !== currentNickClean) {
       const storedUsers = getStoredUsers();
       const existing = storedUsers.find(
         (u) =>
           u.id !== userProfile.id &&
-          normalizeNicknameHandle(u.nickname) === cleanNewNick
+          (u.nickname || '').toLowerCase().replace(/^@/, '') === cleanNewNick
       );
       if (existing) {
         return `Error: The handle "${formattedNick}" is already taken by another student. Please choose a different username.`;
@@ -4485,24 +4103,10 @@ const FullApp: React.FC = () => {
 
     const newAvatarUrl = avatarUrl !== undefined ? avatarUrl : userProfile.avatarUrl;
     const newAvatarKey = avatarKey || userProfile.avatarKey || 'caduceus';
-    const nowIso = new Date().toISOString();
-
-    const prevNickSet = new Set<string>();
-    if (Array.isArray(userProfile.previousNicknames)) {
-      userProfile.previousNicknames.forEach((p) => {
-        const cleanPrev = normalizeNicknameHandle(p);
-        if (cleanPrev && cleanPrev !== cleanNewNick) prevNickSet.add(cleanPrev);
-      });
-    }
-    if (currentNickClean && currentNickClean !== cleanNewNick) {
-      prevNickSet.add(currentNickClean);
-    }
-    const updatedPreviousNicknames = Array.from(prevNickSet);
 
     const updated: UserProfile = sanitizeModulaProfile({
       ...userProfile,
       nickname: formattedNick,
-      previousNicknames: updatedPreviousNicknames,
       realName: realName !== undefined ? realName.trim() : userProfile.realName,
       realNameHidden: realName !== undefined ? realName.trim() : userProfile.realNameHidden,
       studentEmail: studentEmail !== undefined ? studentEmail.trim() : userProfile.studentEmail,
@@ -4515,7 +4119,7 @@ const FullApp: React.FC = () => {
       bio: (bio !== undefined ? bio.trim() : (userProfile.bio || '')).slice(0, 50),
       avatarKey: newAvatarKey,
       avatarUrl: newAvatarUrl,
-      updatedAt: nowIso,
+      updatedAt: new Date().toISOString(),
     });
 
     // Mark recent save timestamp to shield local state against stale race-condition server syncs
@@ -4524,53 +4128,11 @@ const FullApp: React.FC = () => {
       localStorage.setItem('fuhsi_last_profile_save', String(Date.now()));
     } catch (e) {}
 
-    // 1. Update superseded registry BEFORE updating React/DB state so all resolvers immediately see the alias link
-    const isUsernameChanged = cleanNewNick !== currentNickClean;
-    if (isUsernameChanged && userProfile.id && !isModulaAccount(userProfile)) {
-      try {
-        const rawSup = localStorage.getItem('fuhsi_superseded_usernames');
-        const superseded = rawSup ? JSON.parse(rawSup) : {};
-        Object.keys(superseded).forEach((k) => {
-          const entry = superseded[k];
-          if (!entry) return;
-          if (
-            (entry.userId && entry.userId === userProfile.id) ||
-            normalizeNicknameHandle(entry.newNickname) === currentNickClean
-          ) {
-            superseded[k] = {
-              ...entry,
-              newNickname: formattedNick,
-              userId: userProfile.id,
-              changedAt: nowIso,
-            };
-          }
-        });
-        updatedPreviousNicknames.forEach((alias) => {
-          superseded[alias] = {
-            newNickname: formattedNick,
-            userId: userProfile.id,
-            changedAt: nowIso,
-          };
-        });
-        if (cleanNewNick && superseded[cleanNewNick]) {
-          delete superseded[cleanNewNick];
-        }
-        localStorage.setItem('fuhsi_superseded_usernames', JSON.stringify(superseded));
-
-        ['fuhsi_last_login_username', 'fuhsi_remembered_username', 'fuhsi_recent_login_handle'].forEach((k) => {
-          const val = localStorage.getItem(k);
-          if (val && normalizeNicknameHandle(val) === currentNickClean) {
-            localStorage.setItem(k, formattedNick);
-          }
-        });
-      } catch (e) {}
-    }
-
-    const aliasSet = getUserAllHandleAliases(updated, userProfile.nickname);
-
-    // 2. Update React state & persist active user
+    // 1. Update React state
     setUserProfile(updated);
     setNotifTrigger((prev) => prev + 1);
+
+    // 2. Persist active user to localStorage
     try {
       localStorage.setItem('fuhsi_active_user', JSON.stringify(updated));
     } catch (e) {
@@ -4581,267 +4143,97 @@ const FullApp: React.FC = () => {
     try {
       upsertUser(updated);
 
-      if (isUsernameChanged && userProfile.id && !isModulaAccount(userProfile)) {
-        authFetch('/api/users/change-username', {
+      if (cleanNewNick !== currentNickClean && userProfile.id && !isModulaAccount(userProfile)) {
+        fetch('/api/users/change-username', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             userId: userProfile.id,
             newNickname: formattedNick,
             oldNickname: userProfile.nickname,
-            previousNicknames: updatedPreviousNicknames,
-            avatarKey: newAvatarKey,
-            avatarUrl: newAvatarUrl,
           }),
-        }).catch((err) => console.warn('Server username change sync notice:', err));
+        }).catch((err) => console.error('Error syncing username change to central backend:', err));
+
+        // Record in client-side superseded registry and clean old cached identifier references
+        try {
+          const rawSup = localStorage.getItem('fuhsi_superseded_usernames');
+          const superseded = rawSup ? JSON.parse(rawSup) : {};
+          superseded[currentNickClean] = {
+            newNickname: formattedNick,
+            userId: userProfile.id,
+            changedAt: new Date().toISOString(),
+          };
+          localStorage.setItem('fuhsi_superseded_usernames', JSON.stringify(superseded));
+
+          ['fuhsi_last_login_username', 'fuhsi_remembered_username', 'fuhsi_recent_login_handle'].forEach((k) => {
+            const val = localStorage.getItem(k);
+            if (val && val.toLowerCase().replace(/^@/, '') === currentNickClean) {
+              localStorage.setItem(k, formattedNick);
+            }
+          });
+        } catch (e) {}
       }
 
       saveUserToFirestore(updated, currentNickClean).catch((err) => {
-        console.warn('Firestore profile persist notice:', err);
+        console.error('Error persisting user to Firestore:', err);
       });
       uploadAvatarToServer(updated.id, updated.nickname, newAvatarUrl || '').catch((err) => {
-        console.warn('Avatar upload server notice:', err);
+        console.error('Error uploading avatar to central server storage:', err);
       });
       pushServerDbSync({ users: [updated] }).catch((err) => {
-        console.warn('User profile server DB sync notice:', err);
+        console.error('Error syncing user profile to server DB:', err);
       });
     } catch (e) {
-      console.warn('User profile update persistence notice:', e);
+      console.error('Error persisting user profile update:', e);
     }
 
-    // 4. Propagate updated identity, handle, and avatar across ALL existing posts (including embedded quoted/reposted posts) and comments
-    const rewritePostRecord = (p: Post): { post: Post; touched: boolean } => {
-      let touched = false;
-      let nextP = { ...p };
+    // 4. Propagate updated avatar and nickname across existing user posts and comments
+    const oldNick = currentNickClean;
+    const newNick = cleanNewNick;
 
-      if (doesRecordBelongToUser(p as any, updated, userProfile.nickname)) {
-        nextP = {
-          ...nextP,
-          authorId: updated.id,
-          authorNickname: formattedNick,
-          authorAvatarKey: newAvatarKey,
-          authorAvatarUrl: newAvatarUrl,
-        };
-        touched = true;
-      }
-
-      if (isUsernameChanged) {
-        if (Array.isArray(p.likedBy) && p.likedBy.some((k) => aliasSet.has(normalizeNicknameHandle(k)))) {
-          nextP.likedBy = Array.from(
-            new Set(
-              p.likedBy.map((k) => (aliasSet.has(normalizeNicknameHandle(k)) ? cleanNewNick : k))
-            )
-          );
-          touched = true;
+    setPosts((prev) => {
+      const updatedPosts = prev.map((p) => {
+        const pNick = (p.authorNickname || p.nickname || '').toLowerCase().replace(/^@/, '');
+        if (pNick === oldNick || pNick === newNick) {
+          const updatedPost = {
+            ...p,
+            authorNickname: formattedNick,
+            authorAvatarKey: newAvatarKey,
+            authorAvatarUrl: newAvatarUrl,
+          };
+          savePostToFirestore(updatedPost).catch(console.error);
+          return updatedPost;
         }
-        if (Array.isArray(p.bookmarkedBy) && p.bookmarkedBy.some((k) => aliasSet.has(normalizeNicknameHandle(k)))) {
-          nextP.bookmarkedBy = Array.from(
-            new Set(
-              p.bookmarkedBy.map((k) => (aliasSet.has(normalizeNicknameHandle(k)) ? cleanNewNick : k))
-            )
-          );
-          touched = true;
-        }
-        if (Array.isArray(p.repostedBy) && p.repostedBy.some((k) => aliasSet.has(normalizeNicknameHandle(k)))) {
-          nextP.repostedBy = Array.from(
-            new Set(
-              p.repostedBy.map((k) => (aliasSet.has(normalizeNicknameHandle(k)) ? formattedNick : k))
-            )
-          );
-          touched = true;
-        }
-        if (
-          Array.isArray(p.repostRecords) &&
-          p.repostRecords.some((r) => r && aliasSet.has(normalizeNicknameHandle(r.userNickname)))
-        ) {
-          nextP.repostRecords = p.repostRecords.map((r) =>
-            r && aliasSet.has(normalizeNicknameHandle(r.userNickname))
-              ? { ...r, userNickname: formattedNick }
-              : r
-          );
-          touched = true;
-        }
-      }
-
-      if (p.quotedPost) {
-        const qRes = rewritePostRecord(p.quotedPost);
-        if (qRes.touched) {
-          nextP.quotedPost = qRes.post;
-          touched = true;
-        }
-      }
-      if (p.repostedPost) {
-        const rRes = rewritePostRecord(p.repostedPost);
-        if (rRes.touched) {
-          nextP.repostedPost = rRes.post;
-          touched = true;
-        }
-      }
-
-      if (touched) {
-        nextP.updatedAt = nowIso;
-      }
-      return { post: touched ? nextP : p, touched };
-    };
-
-    const currentPostsList = postsRef.current || posts;
-    const syncedProfilePosts: Post[] = [];
-    const updatedPostsList = currentPostsList.map((p) => {
-      const res = rewritePostRecord(p);
-      if (res.touched) syncedProfilePosts.push(res.post);
-      return res.post;
-    });
-    postsRef.current = updatedPostsList;
-    setPosts(updatedPostsList);
-    try {
-      localStorage.setItem('fuhsi_posts_db', JSON.stringify(updatedPostsList));
-    } catch (e) {}
-
-    setSelectedPost((prev) => (prev ? updatedPostsList.find((p) => p.id === prev.id) || rewritePostRecord(prev).post : null));
-    setSelectedAuthorPost((prev) => (prev ? rewritePostRecord(prev).post : null));
-    setModalStack((prevStack) =>
-      prevStack.map((item) => {
-        if (item.type === 'postDetail' && item.post) {
-          const match = updatedPostsList.find((p) => p.id === item.post.id) || rewritePostRecord(item.post).post;
-          return { ...item, post: match };
-        }
-        if (item.type === 'authorProfile' && item.post) {
-          return { ...item, post: rewritePostRecord(item.post).post };
-        }
-        return item;
-      })
-    );
-
-    const currentCommentsList = commentsRef.current || comments;
-    const syncedProfileComments: Comment[] = [];
-    const updatedCommentsList = currentCommentsList.map((c) => {
-      let touched = false;
-      let nextC = { ...c };
-      if (doesRecordBelongToUser(c as any, updated, userProfile.nickname)) {
-        nextC = {
-          ...nextC,
-          authorId: updated.id,
-          authorNickname: formattedNick,
-          authorAvatarKey: newAvatarKey,
-          authorAvatarUrl: newAvatarUrl,
-        };
-        touched = true;
-      }
-      if (isUsernameChanged) {
-        if (c.replyToNickname && aliasSet.has(normalizeNicknameHandle(c.replyToNickname))) {
-          nextC.replyToNickname = formattedNick;
-          touched = true;
-        }
-        if (Array.isArray(c.likedBy) && c.likedBy.some((k) => aliasSet.has(normalizeNicknameHandle(k)))) {
-          nextC.likedBy = Array.from(
-            new Set(c.likedBy.map((k) => (aliasSet.has(normalizeNicknameHandle(k)) ? cleanNewNick : k)))
-          );
-          touched = true;
-        }
-      }
-      if (touched) {
-        nextC.updatedAt = nowIso;
-        syncedProfileComments.push(nextC);
-        return nextC;
-      }
-      return c;
-    });
-    commentsRef.current = updatedCommentsList;
-    setComments(updatedCommentsList);
-    try {
-      localStorage.setItem('fuhsi_comments_db', JSON.stringify(updatedCommentsList));
-    } catch (e) {}
-
-    // 4b. Cascade username change across follows, verifications, marketplace, bookmarks & local notifications
-    if (isUsernameChanged) {
-      const updatedFollows = allFollows.map((f) => {
-        const f1Changed = aliasSet.has(normalizeNicknameHandle(f.followerNickname));
-        const f2Changed = aliasSet.has(normalizeNicknameHandle(f.followingNickname));
-        if (!f1Changed && !f2Changed) return f;
-        return {
-          ...f,
-          followerNickname: f1Changed ? formattedNick : f.followerNickname,
-          followingNickname: f2Changed ? formattedNick : f.followingNickname,
-        };
+        return p;
       });
-      setAllFollows(updatedFollows);
-      saveStoredFollows(updatedFollows);
-      pushServerDbSync({ follows: updatedFollows, replaceFollows: true } as any).catch(() => {});
+      try {
+        localStorage.setItem('fuhsi_posts_db', JSON.stringify(updatedPosts));
+        pushServerDbSync({ posts: updatedPosts, replacePosts: true } as any).catch(console.error);
+      } catch (e) {}
+      return updatedPosts;
+    });
 
-      const updatedVerifs = verificationRequests.map((v) =>
-        aliasSet.has(normalizeNicknameHandle(v.applicantNickname))
-          ? { ...v, applicantNickname: formattedNick }
-          : v
-      );
-      setVerificationRequests(updatedVerifs);
-      try { localStorage.setItem('fuhsi_verifications_db', JSON.stringify(updatedVerifs)); } catch {}
-
-      const updatedMarketplace = marketplaceItems.map((m) =>
-        aliasSet.has(normalizeNicknameHandle(m.sellerNickname))
-          ? { ...m, sellerNickname: formattedNick }
-          : m
-      );
-      setMarketplaceItems(updatedMarketplace);
-      try { localStorage.setItem('fuhsi_marketplace_approved_db', JSON.stringify(updatedMarketplace)); } catch {}
-
-      const updatedPendingMarketplace = pendingMarketplaceItems.map((m) =>
-        aliasSet.has(normalizeNicknameHandle(m.sellerNickname))
-          ? { ...m, sellerNickname: formattedNick }
-          : m
-      );
-      setPendingMarketplaceItems(updatedPendingMarketplace);
-      try { localStorage.setItem('fuhsi_marketplace_pending_db', JSON.stringify(updatedPendingMarketplace)); } catch {}
-
-      if (currentNickClean && cleanNewNick) {
-        setUserBookmarksMap((prevMap) => {
-          const merged = new Set<string>(prevMap[cleanNewNick] || []);
-          aliasSet.forEach((alias) => {
-            if (Array.isArray(prevMap[alias])) {
-              prevMap[alias].forEach((id) => merged.add(id));
-            }
-          });
-          const nextMap = { ...prevMap, [cleanNewNick]: Array.from(merged) };
-          aliasSet.forEach((alias) => {
-            if (alias !== cleanNewNick) delete nextMap[alias];
-          });
-          return nextMap;
-        });
-
-        try {
-          const oldNotifRaw = localStorage.getItem(`fuhsi_user_notifications_${currentNickClean}`);
-          const newNotifRaw = localStorage.getItem(`fuhsi_user_notifications_${cleanNewNick}`);
-          if (oldNotifRaw) {
-            const oldList = JSON.parse(oldNotifRaw);
-            const newList = newNotifRaw ? JSON.parse(newNotifRaw) : [];
-            const combined = mergeNotifications(Array.isArray(newList) ? newList : [], Array.isArray(oldList) ? oldList : [])
-              .map((n: any) => ({ ...n, targetNickname: cleanNewNick }));
-            localStorage.setItem(`fuhsi_user_notifications_${cleanNewNick}`, JSON.stringify(combined));
-            localStorage.removeItem(`fuhsi_user_notifications_${currentNickClean}`);
-          }
-          const oldReadRaw = localStorage.getItem(`fuhsi_notifications_read_${currentNickClean}`);
-          if (oldReadRaw) {
-            const newReadRaw = localStorage.getItem(`fuhsi_notifications_read_${cleanNewNick}`);
-            const mergedRead = {
-              ...(newReadRaw ? JSON.parse(newReadRaw) : {}),
-              ...JSON.parse(oldReadRaw),
-            };
-            localStorage.setItem(`fuhsi_notifications_read_${cleanNewNick}`, JSON.stringify(mergedRead));
-            localStorage.removeItem(`fuhsi_notifications_read_${currentNickClean}`);
-          }
-        } catch {}
-      }
-    }
-
-    setTimeout(() => {
-      syncedProfilePosts.forEach((p) => savePostToFirestore(p).catch((err) => console.warn('Firestore profile post sync notice:', err)));
-      if (syncedProfilePosts.length > 0) {
-        pushServerDbSync({ posts: syncedProfilePosts } as any).catch((err) => console.warn('Server posts sync notice:', err));
-      }
-      syncedProfileComments.forEach((c) => saveCommentToFirestore(c).catch((err) => console.warn('Firestore profile comment sync notice:', err)));
-      if (syncedProfileComments.length > 0) {
-        pushServerDbSync({ comments: syncedProfileComments } as any).catch((err) => console.warn('Server comments sync notice:', err));
-      }
-    }, 0);
+    setComments((prev) => {
+      const updatedComments = prev.map((c) => {
+        const cNick = (c.authorNickname || '').toLowerCase().replace(/^@/, '');
+        if (cNick === oldNick || cNick === newNick) {
+          const updatedComment = {
+            ...c,
+            authorNickname: formattedNick,
+            authorAvatarKey: newAvatarKey,
+            authorAvatarUrl: newAvatarUrl,
+          };
+          saveCommentToFirestore(updatedComment).catch(console.error);
+          return updatedComment;
+        }
+        return c;
+      });
+      try {
+        localStorage.setItem('fuhsi_comments_db', JSON.stringify(updatedComments));
+        pushServerDbSync({ comments: updatedComments, replaceComments: true } as any).catch(console.error);
+      } catch (e) {}
+      return updatedComments;
+    });
 
     // 5. Broadcast profile updated event
     try {
@@ -4881,13 +4273,13 @@ const FullApp: React.FC = () => {
     try {
       upsertUser(updated);
       saveUserToFirestore(updated).catch((err) => {
-        console.warn('Firestore user privacy sync notice:', err);
+        console.error('Error persisting user privacy to Firestore:', err);
       });
       pushServerDbSync({ users: [updated] }).catch((err) => {
-        console.warn('Server user privacy sync notice:', err);
+        console.error('Error syncing user privacy to server DB:', err);
       });
     } catch (e) {
-      console.warn('User privacy update notice:', e);
+      console.error('Error updating user privacy settings:', e);
     }
 
     try {
@@ -4929,7 +4321,7 @@ const FullApp: React.FC = () => {
     if (isNowFollowing) {
       const record = updatedFollows.find((f) => f.id === docId);
       if (record) {
-        saveFollowToFirestore(record).catch((err) => console.warn('Firestore follow save notice:', err));
+        saveFollowToFirestore(record).catch(console.error);
       }
       // Record aggregated follower notification for the target user (applies to both Student and Guest)
       try {
@@ -4945,17 +4337,15 @@ const FullApp: React.FC = () => {
           } as any);
         }
       } catch (err) {
-        console.warn('Error recording follow notification:', err);
+        console.error('Error recording follow notification:', err);
       }
     } else {
-      deleteFollowFromFirestore(docId).catch((err) => console.warn('Firestore unfollow notice:', err));
+      deleteFollowFromFirestore(docId).catch(console.error);
     }
   }, [userProfile?.nickname, allFollows]);
 
   const handleLoginSuccess = useCallback((user: UserProfile) => {
-    const cleanUser = stripSensitiveUserFields(
-      isModulaAccount(user) ? sanitizeModulaProfile(user) : sanitizeUserProfile(user)
-    ) as UserProfile;
+    const cleanUser = isModulaAccount(user) ? sanitizeModulaProfile(user) : sanitizeUserProfile(user);
     try {
       localStorage.setItem('fuhsi_active_user', JSON.stringify(cleanUser));
     } catch (e) {
@@ -4963,7 +4353,6 @@ const FullApp: React.FC = () => {
     }
     setUserProfile(cleanUser);
     setIsLoggedIn(true);
-    setIsCheckingSession(false);
     setShowAuthModal(false);
     setShowProfileModal(false);
     setModalStack([]);
@@ -4973,31 +4362,12 @@ const FullApp: React.FC = () => {
     setShowFollowersDirectoryModal(false);
     setShowCreatePostModal(false);
     setShowPwaModal(false);
-    if (!cleanUser.isAdmin) {
-      setNavIndex(0);
-      try {
-        if (window.location.pathname !== '/' || window.location.hash || window.location.search) {
-          window.history.replaceState({}, '', '/');
-        }
-      } catch {}
-    }
 
     // Update app total members count and trigger allUsers recomputation
     const updatedUsers = getStoredUsers();
     setAppTotalMembers(updatedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
     setNotifTrigger((prev) => prev + 1);
   }, []);
-
-  if (isCheckingSession) {
-    return (
-      <div className="min-h-screen bg-slate-100 dark:bg-slate-900 flex items-center justify-center p-4">
-        <div className="flex flex-col items-center gap-3 text-slate-600 dark:text-slate-300">
-          <div className="w-8 h-8 border-4 border-teal-600 border-t-transparent rounded-full animate-spin" />
-          <span className="text-xs font-bold">Verifying active session...</span>
-        </div>
-      </div>
-    );
-  }
 
   if (!isLoggedIn) {
     return (
@@ -5287,18 +4657,6 @@ const FullApp: React.FC = () => {
             }}
             allUsers={allUsers && allUsers.length > 0 ? allUsers : getStoredUsers()}
             allFollows={allFollows}
-            onOpenAdminConsole={(_section, tab) => {
-              handleNavChange(6);
-              if (tab === 'OFFICIAL_UPDATES') {
-                setTimeout(() => {
-                  window.dispatchEvent(
-                    new CustomEvent('fuhsi_open_admin_desk', {
-                      detail: { deskId: 'official-updates-desk' },
-                    })
-                  );
-                }, 120);
-              }
-            }}
           />
         )}
 
@@ -5411,7 +4769,6 @@ const FullApp: React.FC = () => {
                 onAuthorClick={(author) => {
                   const dummyPost: Post = {
                     id: `author_${author.nickname}`,
-                    authorId: author.authorId || author.id,
                     authorNickname: author.nickname,
                     authorAvatarKey: author.avatarKey || 'caduceus',
                     authorAvatarUrl: author.avatarUrl,
@@ -5436,22 +4793,17 @@ const FullApp: React.FC = () => {
           }
 
           if (item.type === 'authorProfile') {
-            const matchedAuthor = resolveUserIdentity(
-              { userId: (item.post as any).authorId, nickname: item.post.authorNickname || (item.post as any).nickname },
-              allUsers
-            );
             return (
               <AuthorProfileModal
-                key={`modal_author_${matchedAuthor?.id || item.post.id || item.post.authorNickname}_${idx}`}
-                authorId={(item.post as any).authorId || matchedAuthor?.id}
-                authorNickname={matchedAuthor?.nickname || item.post.authorNickname || (item.post as any).nickname || 'Student'}
-                authorAvatarKey={matchedAuthor?.avatarKey || item.post.authorAvatarKey || 'caduceus'}
-                authorAvatarUrl={matchedAuthor?.avatarUrl ?? item.post.authorAvatarUrl}
-                authorBadgeType={(matchedAuthor?.badgeType || item.post.authorBadgeType) as BadgeType}
-                authorBadgeTitle={matchedAuthor?.badgeTitle || item.post.authorBadgeTitle}
-                authorBio={matchedAuthor?.bio}
+                key={`modal_author_${item.post.id || item.post.authorNickname}_${idx}`}
+                authorNickname={item.post.authorNickname || (item.post as any).nickname || 'Student'}
+                authorAvatarKey={item.post.authorAvatarKey || 'caduceus'}
+                authorAvatarUrl={item.post.authorAvatarUrl}
+                authorBadgeType={item.post.authorBadgeType as BadgeType}
+                authorBadgeTitle={item.post.authorBadgeTitle}
+                authorBio={allUsers.find((u) => (u.nickname || '').toLowerCase().replace(/^@/, '') === (item.post.authorNickname || (item.post as any).nickname || '').toLowerCase().replace(/^@/, ''))?.bio}
                 authorPoints={item.post.authorPoints}
-                authorJoinedDate={formatJoinDate(matchedAuthor)}
+                authorJoinedDate={formatJoinDate(allUsers.find((u) => (u.nickname || '').toLowerCase().replace(/^@/, '') === (item.post.authorNickname || '').toLowerCase().replace(/^@/, '')))}
                 currentUserNickname={userProfile?.nickname || ''}
                 userProfile={userProfile}
                 allPosts={postsWithUserBookmarkState}
@@ -5706,47 +5058,39 @@ const FullApp: React.FC = () => {
           )}
 
           {/* Author Profile Details Modal (When clicking author name or avatar) */}
-          {selectedAuthorPost && (() => {
-            const matchedAuthor = resolveUserIdentity(
-              { userId: (selectedAuthorPost as any).authorId, nickname: selectedAuthorPost.authorNickname || selectedAuthorPost.nickname },
-              allUsers
-            );
-            return (
-              <AuthorProfileModal
-                authorId={(selectedAuthorPost as any).authorId || matchedAuthor?.id}
-                authorNickname={matchedAuthor?.nickname || selectedAuthorPost.authorNickname || selectedAuthorPost.nickname || 'Student'}
-                authorAvatarKey={matchedAuthor?.avatarKey || selectedAuthorPost.authorAvatarKey || 'caduceus'}
-                authorAvatarUrl={matchedAuthor?.avatarUrl ?? selectedAuthorPost.authorAvatarUrl}
-                authorBadgeType={(matchedAuthor?.badgeType || selectedAuthorPost.authorBadgeType) as BadgeType}
-                authorBadgeTitle={matchedAuthor?.badgeTitle || selectedAuthorPost.authorBadgeTitle}
-                authorBio={matchedAuthor?.bio}
-                authorPoints={selectedAuthorPost.authorPoints}
-                authorJoinedDate={formatJoinDate(matchedAuthor)}
-                currentUserNickname={userProfile?.nickname || ''}
-                userProfile={userProfile}
-                allPosts={postsWithUserBookmarkState}
-                allComments={comments}
-                allFollows={allFollows}
-                allUsers={allUsers}
-                zIndex={70}
-                onClose={closeModalUI}
-                onLikeClick={handleLikeClick}
-                onBookmarkClick={handleBookmarkClick}
-                onDeletePost={handleDeletePost}
-                onDeleteComment={handleDeleteComment}
-                onEditPost={handleEditPost}
-                onAuthorClick={openAuthorProfile}
-                onCommentClick={openPostDetail}
-                onToggleFollow={handleToggleFollow}
-                onRepost={handleRepost}
-                onUndoRepost={handleUndoRepost}
-                onQuote={handleQuotePost}
-                onStartChat={(recipientNickname, avatarKey, avatarUrl) => {
-                  handleStartChat(recipientNickname, avatarKey, avatarUrl);
-                }}
-              />
-            );
-          })()}
+          {selectedAuthorPost && (
+            <AuthorProfileModal
+              authorNickname={selectedAuthorPost.authorNickname || selectedAuthorPost.nickname || 'Student'}
+              authorAvatarKey={selectedAuthorPost.authorAvatarKey || 'caduceus'}
+              authorAvatarUrl={selectedAuthorPost.authorAvatarUrl}
+              authorBadgeType={selectedAuthorPost.authorBadgeType as BadgeType}
+              authorBadgeTitle={selectedAuthorPost.authorBadgeTitle}
+              authorBio={allUsers.find((u) => (u.nickname || '').toLowerCase().replace(/^@/, '') === (selectedAuthorPost.authorNickname || selectedAuthorPost.nickname || '').toLowerCase().replace(/^@/, ''))?.bio}
+              authorPoints={selectedAuthorPost.authorPoints}
+              authorJoinedDate={formatJoinDate(allUsers.find((u) => (u.nickname || '').toLowerCase().replace(/^@/, '') === (selectedAuthorPost.authorNickname || selectedAuthorPost.nickname || '').toLowerCase().replace(/^@/, '')))}
+              currentUserNickname={userProfile?.nickname || ''}
+              userProfile={userProfile}
+              allPosts={postsWithUserBookmarkState}
+              allComments={comments}
+              allFollows={allFollows}
+              allUsers={allUsers}
+              zIndex={70}
+              onClose={closeModalUI}
+              onLikeClick={handleLikeClick}
+              onBookmarkClick={handleBookmarkClick}
+              onDeletePost={handleDeletePost}
+              onDeleteComment={handleDeleteComment}
+              onAuthorClick={openAuthorProfile}
+              onCommentClick={openPostDetail}
+              onToggleFollow={handleToggleFollow}
+              onRepost={handleRepost}
+              onUndoRepost={handleUndoRepost}
+              onQuote={handleQuotePost}
+              onStartChat={(recipientNickname, avatarKey, avatarUrl) => {
+                handleStartChat(recipientNickname, avatarKey, avatarUrl);
+              }}
+            />
+          )}
 
           {/* Followers / Connections Directory Modal */}
           {showFollowersDirectoryModal && (
@@ -5812,7 +5156,6 @@ const FullApp: React.FC = () => {
               onAuthorClick={(author) => {
                 const dummyPost: Post = {
                   id: `author_${author.nickname}`,
-                  authorId: author.authorId || author.id,
                   authorNickname: author.nickname,
                   authorAvatarKey: author.avatarKey || 'caduceus',
                   authorAvatarUrl: author.avatarUrl,
@@ -5962,11 +5305,4 @@ const FullApp: React.FC = () => {
       </nav>
     </div>
   );
-};
-
-export const App: React.FC = () => {
-  if (MAINTENANCE_MODE) {
-    return <MaintenanceScreen />;
-  }
-  return <FullApp />;
 };

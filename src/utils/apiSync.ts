@@ -1,4 +1,4 @@
-import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, DirectMessage, ChatConversation, ChatReport, FollowRecord, CampusNotification } from '../types';
+import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, DirectMessage, ChatConversation, ChatReport, FollowRecord } from '../types';
 import { normalizeMatricNumber } from './matricValidation';
 import { normalizeBadgeColor } from './verificationUtils';
 import {
@@ -10,7 +10,6 @@ import {
   isDemoDirectMessage,
   isDemoNickname,
 } from './postGenerator';
-import { authFetch } from './authSession';
 
 export interface ServerDbState {
   users: UserProfile[];
@@ -45,7 +44,6 @@ export interface ServerDbState {
   deletedUserNicknames?: string[];
   deletedPostIds?: string[];
   deletedCommentIds?: string[];
-  supersededUsernames?: Record<string, { newNickname: string; userId?: string; changedAt?: string }>;
 }
 
 export function isCommentDeletedLocally(commentId?: string | null): boolean {
@@ -119,7 +117,7 @@ export function mergeUsers(a: UserProfile[] = [], b: UserProfile[] = []): UserPr
       const uId = u.id ? String(u.id).trim() : '';
       const uNick = u.nickname ? String(u.nickname).trim().toLowerCase().replace(/^@/, '') : '';
       const uEmail = u.studentEmail ? String(u.studentEmail).trim().toLowerCase() : '';
-      if (uId === 'usr_admin_modula' || uNick === 'modula' || uNick === 'modular') return false;
+      if (uId === 'usr_admin_modula' || uNick === 'modula') return false;
 
       return deleted.some((d) => {
         if (uId && d.id && String(d.id).trim() === uId) return true;
@@ -207,7 +205,7 @@ export function mergeUsers(a: UserProfile[] = [], b: UserProfile[] = []): UserPr
       }
 
       const targetNick = (primary.nickname || secondary.nickname || '').toLowerCase().replace(/^@/, '');
-      const isMod = (targetNick === 'modula' || targetNick === 'modular') && Boolean(primary.isAdmin || secondary.isAdmin);
+      const isMod = targetNick === 'modula';
 
       const merged: UserProfile = {
         ...secondary,
@@ -250,20 +248,8 @@ export function mergeUsers(a: UserProfile[] = [], b: UserProfile[] = []): UserPr
           if (secondary.verificationStatus === 'approved' || secondary.isVerified) return 'approved';
           return primary.verificationStatus || secondary.verificationStatus || 'unverified';
         })(),
-        isAdmin: Boolean(primary.isAdmin !== undefined ? primary.isAdmin : secondary.isAdmin),
+        isAdmin: Boolean(primary.isAdmin || secondary.isAdmin),
         reputationScore: Math.max(primary.reputationScore || 0, secondary.reputationScore || 0),
-        lastActiveAt: (() => {
-          const pActive = primary.lastActiveAt ? Date.parse(primary.lastActiveAt) || 0 : 0;
-          const sActive = secondary.lastActiveAt ? Date.parse(secondary.lastActiveAt) || 0 : 0;
-          return pActive >= sActive ? (primary.lastActiveAt || secondary.lastActiveAt) : secondary.lastActiveAt;
-        })(),
-        isOnline: (() => {
-          const pActive = primary.lastActiveAt ? Date.parse(primary.lastActiveAt) || 0 : 0;
-          const sActive = secondary.lastActiveAt ? Date.parse(secondary.lastActiveAt) || 0 : 0;
-          if (pActive > sActive) return primary.isOnline;
-          if (sActive > pActive) return secondary.isOnline;
-          return primary.isOnline !== undefined ? primary.isOnline : secondary.isOnline;
-        })(),
         badgeType: (() => {
           if (isMod) {
             return (primary.badgeType && (primary.badgeType as any) !== 'NONE')
@@ -302,26 +288,10 @@ export function mergeUsers(a: UserProfile[] = [], b: UserProfile[] = []): UserPr
           if (secondaryTitle && !isSBad && secondary.isVerified !== false && (secondary.badgeType as any) !== 'NONE') return secondaryTitle;
           return '';
         })(),
-        ...(((primary as any).passwordHash || (secondary as any).passwordHash)
-          ? { passwordHash: (primary as any).passwordHash || (secondary as any).passwordHash }
-          : {}),
-        previousNicknames: (() => {
-          const authClean = (authoritativeNick || '').trim().toLowerCase().replace(/^@+/, '');
-          const set = new Set<string>();
-          [...(secondary.previousNicknames || []), ...(primary.previousNicknames || [])].forEach((n) => {
-            const c = (n || '').trim().toLowerCase().replace(/^@+/, '');
-            if (c && c !== authClean) set.add(c);
-          });
-          const exClean = (existing.nickname || '').trim().toLowerCase().replace(/^@+/, '');
-          const inClean = (u.nickname || '').trim().toLowerCase().replace(/^@+/, '');
-          if (exClean && exClean !== authClean) set.add(exClean);
-          if (inClean && inClean !== authClean) set.add(inClean);
-          return Array.from(set);
-        })(),
+        savedPassword: (primary as any).savedPassword || (primary as any).password || (secondary as any).savedPassword || (secondary as any).password,
+        password: (primary as any).savedPassword || (primary as any).password || (secondary as any).savedPassword || (secondary as any).password,
         updatedAt: primary.updatedAt || secondary.updatedAt || new Date().toISOString(),
       };
-      delete (merged as any).savedPassword;
-      delete (merged as any).password;
       mergedList[existingIndex] = merged;
     }
   };
@@ -607,125 +577,29 @@ export function mergeVerifCandidates(a: any[] = [], b: any[] = []): any[] {
   return Array.from(map.values());
 }
 
-function normalizeHandleList(list: any): string[] {
-  if (!Array.isArray(list)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of list) {
-    if (!item || typeof item !== 'string') continue;
-    const norm = item.toLowerCase().replace(/^@/, '').trim();
-    if (!norm || seen.has(norm)) continue;
-    seen.add(norm);
-    out.push(norm);
-  }
-  return out;
-}
-
-function getDmTimeMs(m: { timestamp?: any; id?: string }): number {
-  if (typeof m.timestamp === 'number' && !isNaN(m.timestamp)) return m.timestamp;
-  if (typeof m.timestamp === 'string') {
-    const parsed = Date.parse(m.timestamp);
-    if (!isNaN(parsed)) return parsed;
-  }
-  if (typeof m.id === 'string') {
-    const match = m.id.match(/(?:dm|msg|sys_group)_(\d{10,14})/);
-    if (match && match[1]) {
-      const n = parseInt(match[1], 10);
-      if (!isNaN(n)) return n;
-    }
-  }
-  return 0;
-}
-
 export function mergeDirectMessages(a: DirectMessage[] = [], b: DirectMessage[] = []): DirectMessage[] {
   const map = new Map<string, DirectMessage>();
-  const processMsg = (m: DirectMessage) => {
-    if (!m?.id || isDemoDirectMessage(m)) return;
-    const existing = map.get(m.id);
-    if (!existing) {
-      map.set(m.id, {
-        ...m,
-        readByUsers: Array.isArray(m.readByUsers) ? normalizeHandleList(m.readByUsers) : m.readByUsers,
-        deletedForUsers: Array.isArray(m.deletedForUsers) ? normalizeHandleList(m.deletedForUsers) : m.deletedForUsers,
-      });
-    } else {
-      const mergedReadBy = normalizeHandleList([...(existing.readByUsers || []), ...(m.readByUsers || [])]);
-      const mergedDeletedFor = normalizeHandleList([...(existing.deletedForUsers || []), ...(m.deletedForUsers || [])]);
-      const isDeletedForEveryone = Boolean(existing.isDeletedForEveryone || m.isDeletedForEveryone);
-
-      let mergedReactions: Record<string, string[]> | undefined = existing.reactions || m.reactions;
-      if (existing.reactions && m.reactions) {
-        mergedReactions = { ...existing.reactions };
-        for (const [emoji, users] of Object.entries(m.reactions)) {
-          const prevUsers = mergedReactions[emoji] || [];
-          const combined = Array.from(new Set([...prevUsers, ...(Array.isArray(users) ? users : [])]));
-          if (combined.length > 0) mergedReactions[emoji] = combined;
-        }
+  a.forEach((m) => m?.id && map.set(m.id, { ...m }));
+  b.forEach((m) => {
+    if (m?.id) {
+      const existing = map.get(m.id);
+      if (existing) {
+        map.set(m.id, {
+          ...existing,
+          ...m,
+          isRead: Boolean(existing.isRead || m.isRead),
+          readAt: m.readAt || existing.readAt,
+        });
+      } else {
+        map.set(m.id, { ...m });
       }
-
-      map.set(m.id, {
-        ...existing,
-        ...m,
-        text: isDeletedForEveryone ? '🚫 This message was deleted' : (m.text || existing.text),
-        isDeletedForEveryone,
-        isRead: Boolean(existing.isRead || m.isRead),
-        readAt: m.readAt || existing.readAt,
-        readByUsers: mergedReadBy.length > 0 ? mergedReadBy : undefined,
-        deletedForUsers: mergedDeletedFor.length > 0 ? mergedDeletedFor : undefined,
-        reactions: mergedReactions,
-      });
     }
-  };
-  a.forEach(processMsg);
-  b.forEach(processMsg);
-  return Array.from(map.values()).sort((x, y) => {
-    const tX = getDmTimeMs(x);
-    const tY = getDmTimeMs(y);
-    if (tX !== tY) return tX - tY;
-    return (x.id || '').localeCompare(y.id || '');
   });
-}
-
-function getNotifTimeMs(n: { createdAt?: string; updatedAt?: string; timestamp?: string; _actionTimestamp?: number }): number {
-  if (typeof n._actionTimestamp === 'number' && !isNaN(n._actionTimestamp)) return n._actionTimestamp;
-  for (const val of [n.updatedAt, n.createdAt, n.timestamp]) {
-    if (typeof val === 'string' && val.trim()) {
-      const parsed = Date.parse(val);
-      if (!isNaN(parsed)) return parsed;
-    }
-  }
-  return 0;
-}
-
-export function mergeNotifications(a: CampusNotification[] = [], b: CampusNotification[] = []): CampusNotification[] {
-  const map = new Map<string, CampusNotification>();
-  const processNotif = (n: any) => {
-    if (!n || !n.id) return;
-    if (n.type === 'DIRECT_MESSAGE' || (typeof n.id === 'string' && n.id.startsWith('notif_dm_'))) return;
-    const existing = map.get(n.id);
-    if (!existing) {
-      const readByUsers = normalizeHandleList(n.readByUsers);
-      map.set(n.id, {
-        ...n,
-        ...(readByUsers.length > 0 ? { readByUsers } : {}),
-      });
-    } else {
-      const readByUsers = normalizeHandleList([...(existing.readByUsers || []), ...(n.readByUsers || [])]);
-      const exTime = getNotifTimeMs(existing as any);
-      const nTime = getNotifTimeMs(n as any);
-      const primary = nTime >= exTime ? n : existing;
-      const secondary = nTime >= exTime ? existing : n;
-      map.set(n.id, {
-        ...secondary,
-        ...primary,
-        isRead: Boolean(existing.isRead || n.isRead),
-        ...(readByUsers.length > 0 ? { readByUsers } : {}),
-      });
-    }
-  };
-  a.forEach(processNotif);
-  b.forEach(processNotif);
-  return Array.from(map.values()).sort((x, y) => getNotifTimeMs(y as any) - getNotifTimeMs(x as any));
+  return Array.from(map.values()).sort((x, y) => {
+    const tX = isNaN(new Date(x.timestamp).getTime()) ? 0 : new Date(x.timestamp).getTime();
+    const tY = isNaN(new Date(y.timestamp).getTime()) ? 0 : new Date(y.timestamp).getTime();
+    return tX - tY;
+  });
 }
 
 export function mergeChatConversations(a: ChatConversation[] = [], b: ChatConversation[] = []): ChatConversation[] {
@@ -783,7 +657,7 @@ export function mergeFollows(a: FollowRecord[] = [], b: FollowRecord[] = []): Fo
  */
 export async function fetchServerDb(): Promise<ServerDbState | null> {
   try {
-    const res = await authFetch('/api/db');
+    const res = await fetch('/api/db');
     if (!res.ok) return null;
     const contentType = res.headers.get('content-type');
     if (!contentType || !contentType.includes('application/json')) {
@@ -804,7 +678,7 @@ export async function fetchServerDb(): Promise<ServerDbState | null> {
  */
 export async function pushServerDbSync(partialDb: Partial<ServerDbState>): Promise<ServerDbState | null> {
   try {
-    const res = await authFetch('/api/db/sync', {
+    const res = await fetch('/api/db/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(partialDb),
@@ -833,7 +707,7 @@ export async function uploadAvatarToServer(
   avatarDataUrl: string
 ): Promise<{ success: boolean; avatarUrl?: string; fileUrl?: string }> {
   try {
-    const res = await authFetch('/api/avatar/upload', {
+    const res = await fetch('/api/avatar/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, nickname, avatarDataUrl }),
@@ -860,7 +734,7 @@ export async function uploadAvatarToServer(
  */
 export async function deleteAvatarFromServer(userId: string): Promise<boolean> {
   try {
-    const res = await authFetch(`/api/avatar/${encodeURIComponent(userId)}`, {
+    const res = await fetch(`/api/avatar/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
     });
     return res.ok;
