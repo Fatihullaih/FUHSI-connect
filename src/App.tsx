@@ -56,7 +56,6 @@ import {
   saveFollowToFirestore,
   deleteFollowFromFirestore,
   deleteMarketplaceApprovedFromFirestore,
-  seedFirestoreInitialDataIfNeeded,
   purgeAllExceptAdminFromFirestore,
   cleanupModulaFirestoreDoc,
 } from './lib/firestoreSync';
@@ -620,12 +619,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     let isMounted = true;
 
-    // Seed initial data to Firestore if Firestore is empty
-    const initialUsers = getStoredUsers();
-    seedFirestoreInitialDataIfNeeded(initialUsers, posts).catch((err) =>
-      console.error('Firestore seed check failed:', err)
-    );
-
     // 0. Subscribe Deleted Users (Tombstones) in real-time from Firestore across all devices
     const unsubDeletedUsers = subscribeDeletedUsers((deletedEntries) => {
       if (!isMounted || !deletedEntries) return;
@@ -674,28 +667,15 @@ export const App: React.FC = () => {
       const validUsers = fsUsers.filter((u) => !isDemoUser(u) && !isDemoNickname(u.nickname) && !isUserPermanentlyDeleted(u));
       if (validUsers.length === 0) return;
 
-      // DO NOT resurrect deleted users from localStoredUsers!
-      // Only keep local users if newly created in the last 60 seconds awaiting cloud sync
+      // Safely merge Firestore users with local snapshot users while respecting deletion tombstones
       const localStoredUsers = getStoredUsers();
-      const brandNewLocalUsers = localStoredUsers.filter((lu) => {
-        if (!lu || isUserPermanentlyDeleted(lu) || isDemoUser(lu) || isDemoNickname(lu.nickname)) return false;
-        const inFs = validUsers.some(
-          (fu) =>
-            (fu.id && lu.id && fu.id === lu.id) ||
-            (fu.nickname && lu.nickname && fu.nickname.toLowerCase() === lu.nickname.toLowerCase())
-        );
-        if (inFs) return false;
-        if (lu.createdAt) {
-          const age = Date.now() - new Date(lu.createdAt).getTime();
-          return age > 0 && age < 60000;
-        }
-        return false;
-      });
-
-      const mergedUsers = [...validUsers, ...brandNewLocalUsers].filter((u) => !isUserPermanentlyDeleted(u));
+      const mergedUsers = mergeUsers(localStoredUsers, validUsers).filter((u) => !isUserPermanentlyDeleted(u));
       localStorage.setItem('fuhsi_users_db', JSON.stringify(mergedUsers));
       setAppTotalMembers(mergedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
       setNotifTrigger((prev) => prev + 1);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+      }
 
       // Reconcile active logged-in user profile
       const activeUserJson = localStorage.getItem('fuhsi_active_user');
@@ -1207,7 +1187,14 @@ export const App: React.FC = () => {
         if (validUsers.length > 0) {
           const localStoredUsers = getStoredUsers();
           const mergedUsers = mergeUsers(localStoredUsers, validUsers);
-          localStorage.setItem('fuhsi_users_db', JSON.stringify(mergedUsers));
+          const nextSerialized = JSON.stringify(mergedUsers);
+          const prevSerialized = localStorage.getItem('fuhsi_users_db');
+          if (nextSerialized !== prevSerialized) {
+            localStorage.setItem('fuhsi_users_db', nextSerialized);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+            }
+          }
           setAppTotalMembers(mergedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
 
           const activeUserJson = localStorage.getItem('fuhsi_active_user');

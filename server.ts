@@ -157,9 +157,10 @@ function persistServerDb() {
 initAndLoadServerDb();
 
 let isFirestoreSyncRunning = false;
+let firestoreUnauthBlockedLogged = false;
 
 async function syncFirestoreToActiveDb() {
-  if (isFirestoreSyncRunning) return;
+  if (isFirestoreSyncRunning || firestoreUnauthBlockedLogged) return;
   isFirestoreSyncRunning = true;
   try {
     const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
@@ -170,8 +171,18 @@ async function syncFirestoreToActiveDb() {
     const app = !getApps().length ? initializeApp(config) : getApps()[0];
     const firestoreDb = getFirestore(app, config.firestoreDatabaseId || '(default)');
 
-    // 1. Fetch tombstones from deleted_users in Firestore
-    const delSnap = await getDocs(collection(firestoreDb, 'deleted_users')).catch(() => ({ forEach: () => {} } as any));
+    // 1. Fetch tombstones from deleted_users in Firestore (also detects auth-required rules early)
+    let delSnap: any;
+    try {
+      delSnap = await getDocs(collection(firestoreDb, 'deleted_users'));
+    } catch (err: any) {
+      if (err?.code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('missing or insufficient permissions')) {
+        firestoreUnauthBlockedLogged = true;
+        console.warn('[Firestore Sync] Skipping unauthenticated background sync (Firestore rules require sign-in).');
+        return;
+      }
+      delSnap = { forEach: () => {} };
+    }
     const fsDeletedIds = new Set<string>((activeDb.deletedUserIds || []).map(String));
     const fsDeletedNicks = new Set<string>((activeDb.deletedUserNicknames || []).map((n: string) => n.toLowerCase().replace(/^@/, '')));
     delSnap.forEach((d: any) => {
