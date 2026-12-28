@@ -12,7 +12,7 @@ import {
 import fuhsiLogo from './assets/images/fuhsi_logo_1785485694958.jpg';
 import { calculateUserPoints } from './utils/reputationUtils';
 import { useAdminPendingCounts } from './utils/adminAlertUtils';
-import { getApprovedMembersCount, getStoredUsers, saveStoredUsers, upsertUser, isGuestAccount, isUserPermanentlyDeleted, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, syncDeletedTombstones, isModulaAccount, sanitizeModulaProfile, sanitizeUserProfile, formatJoinDate, sendVerificationNotification, sendVerificationRevokedNotification, DEFAULT_USERS_LIST } from './utils/userDbUtils';
+import { getApprovedMembersCount, getStoredUsers, saveStoredUsers, upsertUser, isGuestAccount, isUserPermanentlyDeleted, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, syncDeletedTombstones, isModulaAccount, sanitizeModulaProfile, sanitizeUserProfile, formatJoinDate, sendVerificationNotification, sendVerificationRevokedNotification } from './utils/userDbUtils';
 import {
   fetchServerDb,
   pushServerDbSync,
@@ -56,19 +56,10 @@ import {
   saveFollowToFirestore,
   deleteFollowFromFirestore,
   deleteMarketplaceApprovedFromFirestore,
+  seedFirestoreInitialDataIfNeeded,
   purgeAllExceptAdminFromFirestore,
   cleanupModulaFirestoreDoc,
-  syncAllFromFirestoreToLocalAndServer,
 } from './lib/firestoreSync';
-import { onAuthStateChanged } from 'firebase/auth';
-import {
-  auth,
-  firebaseSignOut,
-  FIREBASE_ADMIN_EMAIL,
-  isAdminEmailLinkCallback,
-  completeAdminEmailLinkSignIn,
-  formatAdminEmailLinkError,
-} from './lib/firebase';
 import { initTheme, getStoredTheme, setStoredTheme, ThemeMode } from './utils/themeUtils';
 import { getUserBadgeInfo, normalizeBadgeColor } from './utils/verificationUtils';
 import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, BadgeType, PollOption, DirectMessage, FollowRecord, CampusNotification } from './types';
@@ -176,19 +167,6 @@ export const App: React.FC = () => {
     avatarUrl?: string;
   } | null>(null);
   const [showFollowersDirectoryModal, setShowFollowersDirectoryModal] = useState<boolean>(false);
-  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid || null);
-  const [emailLinkStatus, setEmailLinkStatus] = useState<{
-    mode: 'idle' | 'completing' | 'needs_email' | 'success' | 'error';
-    message?: string;
-    emailInput?: string;
-  }>({ mode: 'idle' });
-
-  useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
-      setFirebaseUid(fbUser?.uid || null);
-    });
-    return () => unsubAuth();
-  }, []);
 
   // Dynamically calculate total registered community members based on approved user accounts only
   useEffect(() => {
@@ -638,9 +616,15 @@ export const App: React.FC = () => {
     } catch (e) { console.error(e); }
   }, [reports]);
 
-  // Real-time Cloud Firestore Database Listener (Instant Sync across all devices when authenticated)
+  // Real-time Cloud Firestore Database Listener (Instant Sync across all devices)
   useEffect(() => {
     let isMounted = true;
+
+    // Seed initial data to Firestore if Firestore is empty
+    const initialUsers = getStoredUsers();
+    seedFirestoreInitialDataIfNeeded(initialUsers, posts).catch((err) =>
+      console.error('Firestore seed check failed:', err)
+    );
 
     // 0. Subscribe Deleted Users (Tombstones) in real-time from Firestore across all devices
     const unsubDeletedUsers = subscribeDeletedUsers((deletedEntries) => {
@@ -690,15 +674,28 @@ export const App: React.FC = () => {
       const validUsers = fsUsers.filter((u) => !isDemoUser(u) && !isDemoNickname(u.nickname) && !isUserPermanentlyDeleted(u));
       if (validUsers.length === 0) return;
 
-      // Safely merge Firestore users with local snapshot users while respecting deletion tombstones
+      // DO NOT resurrect deleted users from localStoredUsers!
+      // Only keep local users if newly created in the last 60 seconds awaiting cloud sync
       const localStoredUsers = getStoredUsers();
-      const mergedUsers = mergeUsers(localStoredUsers, validUsers).filter((u) => !isUserPermanentlyDeleted(u));
+      const brandNewLocalUsers = localStoredUsers.filter((lu) => {
+        if (!lu || isUserPermanentlyDeleted(lu) || isDemoUser(lu) || isDemoNickname(lu.nickname)) return false;
+        const inFs = validUsers.some(
+          (fu) =>
+            (fu.id && lu.id && fu.id === lu.id) ||
+            (fu.nickname && lu.nickname && fu.nickname.toLowerCase() === lu.nickname.toLowerCase())
+        );
+        if (inFs) return false;
+        if (lu.createdAt) {
+          const age = Date.now() - new Date(lu.createdAt).getTime();
+          return age > 0 && age < 60000;
+        }
+        return false;
+      });
+
+      const mergedUsers = [...validUsers, ...brandNewLocalUsers].filter((u) => !isUserPermanentlyDeleted(u));
       localStorage.setItem('fuhsi_users_db', JSON.stringify(mergedUsers));
       setAppTotalMembers(mergedUsers.filter((u) => u.isApproved === true && !u.isDeclined && !isModulaAccount(u) && !u.isAdmin).length);
       setNotifTrigger((prev) => prev + 1);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
-      }
 
       // Reconcile active logged-in user profile
       const activeUserJson = localStorage.getItem('fuhsi_active_user');
@@ -1194,7 +1191,7 @@ export const App: React.FC = () => {
       unsubDirectMessages();
       unsubFollows();
     };
-  }, [firebaseUid]);
+  }, []);
 
   // Periodic Cross-Device Central Database Synchronizer
   useEffect(() => {
@@ -3080,7 +3077,6 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
-    firebaseSignOut().catch(() => {});
     try {
       localStorage.removeItem('fuhsi_active_user');
     } catch (e) {
@@ -4373,136 +4369,9 @@ export const App: React.FC = () => {
     setNotifTrigger((prev) => prev + 1);
   }, []);
 
-  const finalizeAdminEmailLinkSignIn = useCallback(
-    async (emailOverride?: string) => {
-      setEmailLinkStatus({ mode: 'completing', message: 'Completing admin Email Link sign-in...' });
-      try {
-        await completeAdminEmailLinkSignIn(emailOverride);
-        const summary = await syncAllFromFirestoreToLocalAndServer().catch(() => null);
-
-        const localUsers = getStoredUsers();
-        const serverDb = await fetchServerDb().catch(() => null);
-        const combined = mergeUsers(localUsers, serverDb?.users || []);
-        const adminRecord =
-          combined.find((u) => isModulaAccount(u) || u.id === 'usr_admin_modula') ||
-          DEFAULT_USERS_LIST.find((u) => u.id === 'usr_admin_modula') ||
-          DEFAULT_USERS_LIST[0];
-
-        const safeAdmin = sanitizeModulaProfile({
-          ...adminRecord,
-          isAdmin: true,
-          isApproved: true,
-          isDeclined: false,
-        });
-
-        try {
-          if (combined.length > 0) {
-            localStorage.setItem('fuhsi_users_db', JSON.stringify(combined));
-          }
-        } catch {}
-
-        handleLoginSuccess(safeAdmin);
-        setEmailLinkStatus({
-          mode: 'success',
-          message: summary
-            ? `Admin signed in via Email Link. Synced ${summary.totalUsers} accounts from Firestore.`
-            : 'Admin signed in via Email Link.',
-        });
-        setTimeout(() => {
-          setEmailLinkStatus((prev) => (prev.mode === 'success' ? { mode: 'idle' } : prev));
-        }, 6000);
-      } catch (err: any) {
-        if (err?.code === 'auth/email-required') {
-          setEmailLinkStatus({
-            mode: 'needs_email',
-            emailInput: FIREBASE_ADMIN_EMAIL,
-            message: err.message,
-          });
-        } else {
-          setEmailLinkStatus({
-            mode: 'error',
-            message: formatAdminEmailLinkError(err),
-          });
-        }
-      }
-    },
-    [handleLoginSuccess]
-  );
-
-  useEffect(() => {
-    if (isAdminEmailLinkCallback()) {
-      finalizeAdminEmailLinkSignIn();
-    }
-  }, [finalizeAdminEmailLinkSignIn]);
-
-  const emailLinkOverlay =
-    emailLinkStatus.mode === 'needs_email' ? (
-      <div className="fixed inset-0 z-[100] bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            finalizeAdminEmailLinkSignIn(emailLinkStatus.emailInput || FIREBASE_ADMIN_EMAIL);
-          }}
-          className="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl p-5 space-y-3"
-        >
-          <h3 className="text-sm font-extrabold text-slate-900">Confirm Admin Email</h3>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            This sign-in link was opened on a new browser or device. Confirm your admin email to finish signing in.
-          </p>
-          <input
-            type="email"
-            value={emailLinkStatus.emailInput || ''}
-            onChange={(e) =>
-              setEmailLinkStatus((prev) => ({ ...prev, emailInput: e.target.value }))
-            }
-            placeholder={FIREBASE_ADMIN_EMAIL}
-            className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
-            required
-          />
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setEmailLinkStatus({ mode: 'idle' })}
-              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer"
-            >
-              Finish Sign-In
-            </button>
-          </div>
-        </form>
-      </div>
-    ) : emailLinkStatus.mode === 'completing' || emailLinkStatus.mode === 'success' || emailLinkStatus.mode === 'error' ? (
-      <div
-        className={`fixed top-3 left-1/2 -translate-x-1/2 z-[100] max-w-md w-[92%] px-4 py-2.5 rounded-xl shadow-lg border text-xs font-bold flex items-center justify-between gap-3 ${
-          emailLinkStatus.mode === 'error'
-            ? 'bg-rose-50 border-rose-200 text-rose-800'
-            : emailLinkStatus.mode === 'success'
-            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-            : 'bg-teal-50 border-teal-200 text-teal-900'
-        }`}
-      >
-        <span>{emailLinkStatus.message}</span>
-        {emailLinkStatus.mode !== 'completing' && (
-          <button
-            type="button"
-            onClick={() => setEmailLinkStatus({ mode: 'idle' })}
-            className="text-[11px] font-black underline cursor-pointer shrink-0"
-          >
-            Dismiss
-          </button>
-        )}
-      </div>
-    ) : null;
-
   if (!isLoggedIn) {
     return (
       <div className="min-h-screen bg-slate-100 dark:bg-slate-900 flex items-center justify-center p-2 sm:p-4">
-        {emailLinkOverlay}
         <AuthModal
           isOpen={true}
           canClose={false}
@@ -4515,7 +4384,6 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] flex flex-col justify-between selection:bg-teal-500 selection:text-white">
-      {emailLinkOverlay}
       {/* Top App Header with Twitter-style Profile Picture Avatar on Left */}
       <header className="sticky top-0 z-30 bg-teal-800 text-white shadow-xs border-b border-teal-900/40">
         <div className="max-w-2xl mx-auto px-3.5 py-2 flex items-center justify-between">
