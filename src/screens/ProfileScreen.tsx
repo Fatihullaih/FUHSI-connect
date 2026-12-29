@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { UserProfile, Post, Comment, FollowRecord } from '../types';
+import { UserProfile, Post, Comment, FollowRecord, VerificationRequest } from '../types';
 import { compressImageFile, optimizeAvatarImage } from '../utils/imageUtils';
 import { calculateUserPoints, getUserPointsBreakdown } from '../utils/reputationUtils';
 import { getFollowersCount, getFollowingCount, normalizeHandle } from '../utils/followUtils';
@@ -58,6 +58,8 @@ import { getUserBadgeInfo } from '../utils/verificationUtils';
 import { isGuestAccount, isModulaAccount } from '../utils/userDbUtils';
 import { ImageCropModal } from '../components/ImageCropModal';
 import { useBackHandler, NAV_PRIORITY, navigateBack, pushNavState } from '../utils/navigationStack';
+import { FUHSI_DEPARTMENTS, FUHSI_LEVELS } from '../components/AuthModal';
+import { validateMatricCredentials, LEVEL_TO_MATRIC_YEAR_MAP, getDepartmentMapping } from '../utils/matricValidation';
 
 export type SettingsSubpage = 'main' | 'edit_profile' | 'display_mode' | 'privacy_visibility' | 'help_support' | 'delete_account' | 'logout_confirm' | 'get_verified';
 
@@ -67,6 +69,7 @@ interface ProfileScreenProps {
   allComments?: Comment[];
   allFollows?: FollowRecord[];
   allUsers?: UserProfile[];
+  verificationRequests?: VerificationRequest[];
   bookmarkedPostIds?: string[];
   initialOpenSettings?: boolean;
   initialSettingsSubpage?: SettingsSubpage;
@@ -125,6 +128,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   allComments = [],
   allFollows = [],
   allUsers = [],
+  verificationRequests = [],
   bookmarkedPostIds = [],
   initialOpenSettings,
   initialSettingsSubpage,
@@ -166,6 +170,89 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [deleteErrorMessage, setDeleteErrorMessage] = useState<string | null>(null);
+
+  // Guest-to-Student Upgrade Request State
+  const [showUpgradeForm, setShowUpgradeForm] = useState(false);
+  const [upgradeDept, setUpgradeDept] = useState('');
+  const [upgradeLevel, setUpgradeLevel] = useState('100L');
+  const [upgradeMatric, setUpgradeMatric] = useState('');
+  const [upgradeSubmitting, setUpgradeSubmitting] = useState(false);
+  const [upgradeError, setUpgradeError] = useState('');
+  const [upgradeSuccess, setUpgradeSuccess] = useState('');
+  const [localUpgradeRequest, setLocalUpgradeRequest] = useState<VerificationRequest | null>(null);
+
+  const latestUpgradeRequest = useMemo(() => {
+    if (!userProfile) return null;
+    if (localUpgradeRequest) return localUpgradeRequest;
+    const cleanNick = (userProfile.nickname || '').toLowerCase().replace(/^@+/, '');
+    const matching = (verificationRequests || []).filter(
+      (r) =>
+        r &&
+        r.requestType === 'STUDENT_CONVERSION' &&
+        ((r.userId && r.userId === userProfile.id) ||
+          (r.applicantNickname || '').toLowerCase().replace(/^@+/, '') === cleanNick)
+    );
+    matching.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+    return matching[0] || null;
+  }, [verificationRequests, userProfile, localUpgradeRequest]);
+
+  const handleSubmitStudentUpgrade = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userProfile) return;
+    setUpgradeError('');
+    setUpgradeSuccess('');
+
+    if (!upgradeDept) {
+      setUpgradeError('Please select your Department.');
+      return;
+    }
+    if (!upgradeLevel) {
+      setUpgradeError('Please select your Level.');
+      return;
+    }
+    if (!upgradeMatric.trim()) {
+      setUpgradeError('Please enter your Matric Number.');
+      return;
+    }
+
+    const validation = validateMatricCredentials(upgradeMatric, upgradeDept, upgradeLevel);
+    if (!validation.isValid) {
+      setUpgradeError(validation.errorMessage || 'Invalid matric number.');
+      return;
+    }
+
+    setUpgradeSubmitting(true);
+    try {
+      const resp = await fetch('/api/users/request-student-upgrade', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: userProfile.id,
+          department: upgradeDept,
+          level: upgradeLevel,
+          matricNumber: validation.normalizedMatric || upgradeMatric.trim(),
+        }),
+      });
+      const ct = resp.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setUpgradeError(`Unable to reach the server (HTTP ${resp.status}). Please try again later.`);
+        return;
+      }
+      const data = await resp.json();
+      if (!resp.ok || !data?.success) {
+        setUpgradeError(data?.error || 'Could not submit your upgrade request.');
+        return;
+      }
+      setLocalUpgradeRequest(data.request);
+      setUpgradeSuccess('Upgrade request submitted! Once an admin verifies your matriculation details, your account will be upgraded in place with all your history intact.');
+      setShowUpgradeForm(false);
+      window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+    } catch {
+      setUpgradeError('Connection error submitting upgrade request. Please try again.');
+    } finally {
+      setUpgradeSubmitting(false);
+    }
+  };
 
   // Edit Form state (owner personal details)
   const [nickname, setNickname] = useState(userProfile?.nickname || '@Student');
@@ -788,6 +875,173 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 <span className="text-slate-500 group-hover:text-teal-700 font-bold">Followers</span>
               </button>
             </div>
+
+            {/* Guest-to-Student Upgrade Option (keeps genuine Guests as Guests until upgraded) */}
+            {isGuest && !isMod && (
+              <div className="pt-3 border-t border-slate-100">
+                <div className="bg-teal-50/70 border border-teal-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div className="flex items-start gap-2.5">
+                      <GraduationCap className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
+                      <div>
+                        <h3 className="text-xs sm:text-sm font-extrabold text-teal-950">
+                          Now a FUHSI Student?
+                        </h3>
+                        <p className="text-[11px] text-teal-900/80 leading-relaxed mt-0.5">
+                          Upgrade this existing Guest account to a Student account to unlock Campus Chat and Marketplace while keeping your username and history. Genuine visitors can remain Guests.
+                        </p>
+                      </div>
+                    </div>
+                    {latestUpgradeRequest?.status === 'PENDING' && (
+                      <span className="text-[10px] font-black uppercase tracking-wide px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300">
+                        Pending Review
+                      </span>
+                    )}
+                    {latestUpgradeRequest?.status === 'DECLINED' && (
+                      <span className="text-[10px] font-black uppercase tracking-wide px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-300">
+                        Declined
+                      </span>
+                    )}
+                  </div>
+
+                  {upgradeSuccess && (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold flex items-start gap-2">
+                      <CheckCircle2 size={15} className="shrink-0 mt-0.5 text-emerald-600" />
+                      <span>{upgradeSuccess}</span>
+                    </div>
+                  )}
+
+                  {latestUpgradeRequest?.status === 'PENDING' && !showUpgradeForm && (
+                    <div className="p-2.5 rounded-xl bg-white border border-amber-200 text-xs text-slate-700 space-y-1">
+                      <p className="font-bold text-slate-900">
+                        Submitted Details ({latestUpgradeRequest.level})
+                      </p>
+                      <p>
+                        {latestUpgradeRequest.department} • <span className="font-mono font-bold">{latestUpgradeRequest.matricNumber}</span>
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Awaiting administrator verification. Your existing Guest account stays active in the meantime.
+                      </p>
+                    </div>
+                  )}
+
+                  {latestUpgradeRequest?.status === 'DECLINED' && !showUpgradeForm && (
+                    <div className="p-2.5 rounded-xl bg-white border border-rose-200 text-xs text-rose-900">
+                      <p className="font-semibold">
+                        Previous request was declined{latestUpgradeRequest.reviewNote ? `: ${latestUpgradeRequest.reviewNote}` : '.'}
+                      </p>
+                    </div>
+                  )}
+
+                  {!showUpgradeForm ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUpgradeDept(latestUpgradeRequest?.department || '');
+                        setUpgradeLevel(latestUpgradeRequest?.level || '100L');
+                        setUpgradeMatric(latestUpgradeRequest?.matricNumber || '');
+                        setUpgradeError('');
+                        setUpgradeSuccess('');
+                        setShowUpgradeForm(true);
+                      }}
+                      className="w-full py-2.5 px-3 bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                    >
+                      <GraduationCap size={14} />
+                      <span>
+                        {latestUpgradeRequest?.status === 'PENDING'
+                          ? 'Edit Pending Upgrade Request'
+                          : latestUpgradeRequest?.status === 'DECLINED'
+                          ? 'Resubmit Upgrade Request'
+                          : 'Upgrade to Student Account'}
+                      </span>
+                    </button>
+                  ) : (
+                    <form onSubmit={handleSubmitStudentUpgrade} className="space-y-3 bg-white border border-teal-200 rounded-xl p-3.5">
+                      {upgradeError && (
+                        <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                          {upgradeError}
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                          Department <span className="text-rose-500">*</span>
+                        </label>
+                        <select
+                          value={upgradeDept}
+                          onChange={(e) => {
+                            setUpgradeDept(e.target.value);
+                            setUpgradeError('');
+                          }}
+                          className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
+                        >
+                          <option value="">-- Select Department --</option>
+                          {FUHSI_DEPARTMENTS.map((dept) => (
+                            <option key={dept} value={dept}>
+                              {dept}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                            Level <span className="text-rose-500">*</span>
+                          </label>
+                          <select
+                            value={upgradeLevel}
+                            onChange={(e) => {
+                              setUpgradeLevel(e.target.value);
+                              setUpgradeError('');
+                            }}
+                            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
+                          >
+                            {FUHSI_LEVELS.map((lvl) => (
+                              <option key={lvl} value={lvl}>
+                                {lvl}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                            Matric Number <span className="text-rose-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={upgradeMatric}
+                            onChange={(e) => {
+                              setUpgradeMatric(e.target.value);
+                              setUpgradeError('');
+                            }}
+                            placeholder={`${LEVEL_TO_MATRIC_YEAR_MAP[upgradeLevel] || '26'}/${getDepartmentMapping(upgradeDept)?.primary || 'NSC'}/001`}
+                            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold uppercase text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="submit"
+                          disabled={upgradeSubmitting}
+                          className="flex-1 py-2 px-3 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-extrabold text-xs rounded-lg cursor-pointer transition-colors"
+                        >
+                          {upgradeSubmitting ? 'Submitting...' : 'Submit Upgrade Request'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowUpgradeForm(false);
+                            setUpgradeError('');
+                          }}
+                          className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-lg cursor-pointer transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

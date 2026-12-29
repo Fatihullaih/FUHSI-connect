@@ -336,6 +336,7 @@ export interface ChatReport {
 
 export interface VerificationRequest {
   id: string;
+  userId?: string;
   applicantNickname: string;
   applicantFullName?: string;
   realName?: string;
@@ -356,6 +357,8 @@ export interface VerificationRequest {
   status: 'PENDING' | 'APPROVED' | 'DECLINED' | 'REVOKED' | 'REJECTED';
   assignedBadgeType?: BadgeType;
   assignedBadgeTitle?: string;
+  reviewNote?: string;
+  reviewedAt?: string;
 }
 
 export interface Report {

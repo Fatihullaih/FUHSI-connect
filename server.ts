@@ -19,7 +19,7 @@ import {
   mergeChatRestrictions,
   mergeFollows,
 } from './src/utils/apiSync';
-import { normalizeMatricNumber } from './src/utils/matricValidation';
+import { normalizeMatricNumber, validateMatricCredentials } from './src/utils/matricValidation';
 import {
   isDemoUser,
   isDemoPost,
@@ -344,9 +344,431 @@ setInterval(() => {
   syncFirestoreToActiveDb().catch(() => {});
 }, 20000);
 
+// Health / Diagnostics Endpoint (no secrets or PII)
+app.get('/api/health', (_req, res) => {
+  const pendingUpgradesCount = (activeDb.verificationRequests || []).filter(
+    (v: any) => v && v.requestType === 'STUDENT_CONVERSION' && v.status === 'PENDING'
+  ).length;
+  return res.json({
+    ok: true,
+    database: 'central-express-store',
+    usersCount: (activeDb.users || []).length,
+    postsCount: (activeDb.posts || []).length,
+    pendingUpgradesCount,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Central DB API Endpoints
 app.get('/api/db', (req, res) => {
   return res.json({ success: true, db: activeDb });
+});
+
+function findMatricConflict(
+  matricRaw: string,
+  excludeUserId?: string,
+  excludeNickname?: string
+): { source: 'user' | 'upgrade_request'; id: string; nickname?: string } | null {
+  const target = normalizeMatricNumber(matricRaw || '');
+  if (!target) return null;
+
+  const exId = String(excludeUserId || '').trim();
+  const exNick = String(excludeNickname || '').trim().toLowerCase().replace(/^@+/, '');
+  const deletedIds = new Set((activeDb.deletedUserIds || []).map(String));
+  const deletedNicks = new Set((activeDb.deletedUserNicknames || []).map((n: any) => String(n).toLowerCase().replace(/^@+/, '')));
+
+  for (const u of (activeDb.users || [])) {
+    if (!u || !u.matricNumber) continue;
+    const uId = String(u.id || '').trim();
+    const uNick = String(u.nickname || '').trim().toLowerCase().replace(/^@+/, '');
+    if (deletedIds.has(uId) || deletedNicks.has(uNick)) continue;
+    if (exId && uId === exId) continue;
+    if (exNick && uNick === exNick) continue;
+    if (normalizeMatricNumber(u.matricNumber) === target) {
+      return { source: 'user', id: uId, nickname: u.nickname };
+    }
+  }
+
+  for (const r of (activeDb.verificationRequests || [])) {
+    if (!r || !r.matricNumber) continue;
+    if (r.requestType !== 'STUDENT_CONVERSION') continue;
+    if (r.status !== 'PENDING') continue;
+    const rUserId = String(r.userId || '').trim();
+    const rNick = String(r.applicantNickname || '').trim().toLowerCase().replace(/^@+/, '');
+    if (exId && rUserId && rUserId === exId) continue;
+    if (exNick && rNick && rNick === exNick) continue;
+    if (normalizeMatricNumber(r.matricNumber) === target) {
+      return { source: 'upgrade_request', id: String(r.id || ''), nickname: r.applicantNickname };
+    }
+  }
+
+  return null;
+}
+
+function appendUserNotification(nickname: string, title: string, message: string, type: string = 'SYSTEM') {
+  const cleanNick = String(nickname || '').trim().toLowerCase().replace(/^@+/, '');
+  if (!cleanNick) return;
+  if (!activeDb.notifications || typeof activeDb.notifications !== 'object') {
+    activeDb.notifications = {};
+  }
+  const existingList = Array.isArray((activeDb.notifications as any)[cleanNick])
+    ? (activeDb.notifications as any)[cleanNick]
+    : [];
+  const notif = {
+    id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    title,
+    message,
+    type,
+    isRead: false,
+    timestamp: new Date().toISOString(),
+  };
+  (activeDb.notifications as any)[cleanNick] = [notif, ...existingList].slice(0, 100);
+}
+
+// Centralized Authoritative Registration Endpoint
+// Enforces username uniqueness, 100L-500L matric format (including 26/DEPT/NUM), and central matric uniqueness.
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const body = req.body || {};
+    const rawNickname = String(body.nickname || '').trim();
+    const cleanNick = rawNickname.toLowerCase().replace(/^@+/, '').trim();
+    const displayNick = cleanNick ? `@${rawNickname.replace(/^@+/, '').trim()}` : '';
+    const realName = String(body.realName || '').trim();
+    const studentEmail = String(body.studentEmail || '').trim();
+    const phoneDigits = String(body.emergencyHomePhone || body.phone || '').replace(/\D/g, '');
+    const password = String(body.password || body.savedPassword || '').trim();
+    const accountType: 'Student' | 'Guest' = body.accountType === 'Guest' ? 'Guest' : 'Student';
+    const department = accountType === 'Student' ? String(body.department || '').trim() : '';
+    const level = accountType === 'Student' ? String(body.level || '').trim() : '';
+    const rawMatric = accountType === 'Student' ? String(body.matricNumber || '').trim() : '';
+    const avatarKey = String(body.avatarKey || 'caduceus').trim() || 'caduceus';
+
+    if (!cleanNick || cleanNick.length < 2) {
+      return res.status(400).json({ success: false, error: 'Please choose a valid Username (at least 2 characters).' });
+    }
+    if (cleanNick === 'modula' || isDemoNickname(cleanNick)) {
+      return res.status(400).json({ success: false, error: 'This username is reserved and cannot be registered.' });
+    }
+    if (!realName) {
+      return res.status(400).json({ success: false, error: 'Full Name is required.' });
+    }
+    if (studentEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(studentEmail)) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
+    }
+    if (phoneDigits.length !== 11) {
+      return res.status(400).json({ success: false, error: 'Phone number must be 11 digits.' });
+    }
+    if (password.length < 4) {
+      return res.status(400).json({ success: false, error: 'Security Password must be at least 4 characters.' });
+    }
+
+    // Username uniqueness across active DB
+    const existingNick = (activeDb.users || []).find((u: any) => {
+      if (!u || !u.nickname) return false;
+      return String(u.nickname).toLowerCase().replace(/^@+/, '').trim() === cleanNick;
+    });
+    if (existingNick) {
+      return res.status(409).json({ success: false, error: 'This Username is already taken. Please choose another username.' });
+    }
+
+    // Validate matriculation number for Student accounts (including 100L 26/DEPT/NUM)
+    let normalizedMatric = '';
+    if (accountType === 'Student') {
+      if (!department) {
+        return res.status(400).json({ success: false, error: 'Please select your Department.' });
+      }
+      if (!level) {
+        return res.status(400).json({ success: false, error: 'Please select your Level.' });
+      }
+      if (!rawMatric) {
+        return res.status(400).json({ success: false, error: 'Matric Number is required for Student registration.' });
+      }
+      const validation = validateMatricCredentials(rawMatric, department, level);
+      if (!validation.isValid) {
+        return res.status(400).json({ success: false, error: validation.errorMessage || 'Invalid matric number.' });
+      }
+      normalizedMatric = validation.normalizedMatric || normalizeMatricNumber(rawMatric);
+
+      const conflict = findMatricConflict(normalizedMatric);
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          error: 'This matriculation number is already associated with an account or pending upgrade request.',
+          conflictField: 'matricNumber',
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const newUser: any = {
+      id: userId,
+      nickname: displayNick,
+      accountType,
+      realName,
+      studentEmail: studentEmail || undefined,
+      matricNumber: accountType === 'Student' ? normalizedMatric : undefined,
+      emergencyHomePhone: phoneDigits,
+      department: accountType === 'Student' ? department : '',
+      level: accountType === 'Student' ? level : '',
+      bio: '',
+      avatarKey,
+      badgeType: 'GREEN',
+      badgeTitle: accountType === 'Student' ? 'FUHSI Student' : 'Guest',
+      reputationScore: 20,
+      isVerified: false,
+      isApproved: true,
+      isDeclined: false,
+      isAdmin: false,
+      strikes: 0,
+      isBanned: false,
+      savedPassword: password,
+      password,
+      joinedDate: new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(new Date()),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (isDemoUser(newUser)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please use a real email address and username (reserved demo/example identifiers are not allowed).',
+      });
+    }
+
+    // Un-tombstone if previously deleted nickname is registering fresh
+    activeDb.deletedUserNicknames = (activeDb.deletedUserNicknames || []).filter(
+      (n: string) => String(n).toLowerCase().replace(/^@+/, '') !== cleanNick
+    );
+    activeDb.users = [...(activeDb.users || []), newUser];
+    persistServerDb();
+
+    return res.json({ success: true, user: newUser });
+  } catch (err: any) {
+    console.error('[Auth API] Register error:', err);
+    return res.status(500).json({ success: false, error: 'Registration service error. Please try again.' });
+  }
+});
+
+// Guest-to-Student Account Upgrade Request (preserves existing Guest account; never creates a duplicate)
+app.post('/api/users/request-student-upgrade', (req, res) => {
+  try {
+    const { userId, department, level, matricNumber } = req.body || {};
+    const targetId = String(userId || '').trim();
+    const cleanDept = String(department || '').trim();
+    const cleanLevel = String(level || '').trim();
+    const rawMatric = String(matricNumber || '').trim();
+
+    if (!targetId) {
+      return res.status(400).json({ success: false, error: 'Account ID is required.' });
+    }
+
+    const userIndex = (activeDb.users || []).findIndex((u: any) => String(u.id || '').trim() === targetId);
+    if (userIndex === -1) {
+      return res.status(404).json({ success: false, error: 'Account not found in central database.' });
+    }
+
+    const existingUser = activeDb.users[userIndex];
+    if (existingUser.isAdmin || existingUser.accountType === 'Admin') {
+      return res.status(400).json({ success: false, error: 'Administrator accounts cannot be upgraded to Student.' });
+    }
+    const isCurrentlyGuest =
+      existingUser.accountType === 'Guest' ||
+      existingUser.badgeTitle === 'Guest' ||
+      (!existingUser.accountType && !existingUser.matricNumber);
+    if (!isCurrentlyGuest) {
+      return res.status(400).json({ success: false, error: 'This account is already registered as a Student.' });
+    }
+
+    if (!cleanDept) {
+      return res.status(400).json({ success: false, error: 'Please select your Department.' });
+    }
+    if (!cleanLevel) {
+      return res.status(400).json({ success: false, error: 'Please select your Level.' });
+    }
+    if (!rawMatric) {
+      return res.status(400).json({ success: false, error: 'Matric Number is required.' });
+    }
+
+    const validation = validateMatricCredentials(rawMatric, cleanDept, cleanLevel);
+    if (!validation.isValid) {
+      return res.status(400).json({ success: false, error: validation.errorMessage || 'Invalid matric number.' });
+    }
+    const normalizedMatric = validation.normalizedMatric || normalizeMatricNumber(rawMatric);
+
+    // Ensure matric is not already used by any other user or pending upgrade request
+    const conflict = findMatricConflict(normalizedMatric, existingUser.id, existingUser.nickname);
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        error: 'This matriculation number is already registered to another account or pending upgrade request.',
+      });
+    }
+
+    const existingPendingIdx = (activeDb.verificationRequests || []).findIndex(
+      (r: any) =>
+        r &&
+        r.requestType === 'STUDENT_CONVERSION' &&
+        r.status === 'PENDING' &&
+        (String(r.userId || '') === String(existingUser.id) ||
+          String(r.applicantNickname || '').toLowerCase().replace(/^@+/, '') === String(existingUser.nickname || '').toLowerCase().replace(/^@+/, ''))
+    );
+
+    const nowIso = new Date().toISOString();
+    const requestRecord: any = {
+      id: existingPendingIdx >= 0 ? activeDb.verificationRequests[existingPendingIdx].id : `upg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId: existingUser.id,
+      applicantNickname: existingUser.nickname,
+      applicantAvatarKey: existingUser.avatarKey || 'caduceus',
+      applicantAvatarUrl: existingUser.avatarUrl,
+      requestType: 'STUDENT_CONVERSION',
+      department: cleanDept,
+      level: cleanLevel,
+      matricNumber: normalizedMatric,
+      proofDetails: `Guest-to-Student upgrade request for ${cleanDept} (${cleanLevel}) — ${normalizedMatric}`,
+      status: 'PENDING',
+      timestamp: nowIso,
+      reviewNote: '',
+    };
+
+    if (!Array.isArray(activeDb.verificationRequests)) {
+      activeDb.verificationRequests = [];
+    }
+    if (existingPendingIdx >= 0) {
+      activeDb.verificationRequests[existingPendingIdx] = {
+        ...activeDb.verificationRequests[existingPendingIdx],
+        ...requestRecord,
+      };
+    } else {
+      activeDb.verificationRequests = [requestRecord, ...activeDb.verificationRequests];
+    }
+
+    persistServerDb();
+    return res.json({ success: true, request: requestRecord });
+  } catch (err: any) {
+    console.error('[Upgrade Request API] Error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to submit upgrade request.' });
+  }
+});
+
+// Admin Review Endpoint for Guest-to-Student Upgrades
+// Updates the existing user record IN PLACE (preserving id, nickname, profile, password, and history).
+app.post('/api/admin/review-student-upgrade', (req, res) => {
+  try {
+    const { adminUserId, requestId, decision, note } = req.body || {};
+    const adminId = String(adminUserId || '').trim();
+    const reqId = String(requestId || '').trim();
+    const upperDecision = String(decision || '').trim().toUpperCase();
+    const reviewNote = String(note || '').trim();
+
+    // Verify caller is an administrator in the central database
+    const adminUser = (activeDb.users || []).find((u: any) => String(u.id || '').trim() === adminId);
+    const isAuthorizedAdmin = adminId === 'usr_admin_modula' || Boolean(adminUser && (adminUser.isAdmin || adminUser.accountType === 'Admin'));
+    if (!isAuthorizedAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator permission required.' });
+    }
+
+    if (!reqId || (upperDecision !== 'APPROVE' && upperDecision !== 'DECLINE')) {
+      return res.status(400).json({ success: false, error: 'Valid requestId and decision (APPROVE or DECLINE) are required.' });
+    }
+
+    const reqIndex = (activeDb.verificationRequests || []).findIndex((r: any) => String(r.id || '') === reqId);
+    if (reqIndex === -1) {
+      return res.status(404).json({ success: false, error: 'Upgrade request not found.' });
+    }
+
+    const upgradeReq: any = activeDb.verificationRequests[reqIndex];
+    if (upgradeReq.requestType !== 'STUDENT_CONVERSION') {
+      return res.status(400).json({ success: false, error: 'Selected request is not a Guest-to-Student upgrade.' });
+    }
+
+    const targetNickClean = String(upgradeReq.applicantNickname || '').toLowerCase().replace(/^@+/, '');
+    const userIndex = (activeDb.users || []).findIndex((u: any) => {
+      if (upgradeReq.userId && String(u.id || '') === String(upgradeReq.userId)) return true;
+      return String(u.nickname || '').toLowerCase().replace(/^@+/, '') === targetNickClean;
+    });
+
+    if (userIndex === -1) {
+      return res.status(404).json({ success: false, error: 'Original Guest account could not be found.' });
+    }
+
+    const existingUser: any = activeDb.users[userIndex];
+    const nowIso = new Date().toISOString();
+
+    if (upperDecision === 'DECLINE') {
+      const updatedReq = {
+        ...upgradeReq,
+        status: 'DECLINED',
+        reviewNote: reviewNote || 'Upgrade request declined by administrator.',
+        reviewedAt: nowIso,
+      };
+      activeDb.verificationRequests[reqIndex] = updatedReq;
+      appendUserNotification(
+        existingUser.nickname,
+        'Student Upgrade Declined',
+        reviewNote
+          ? `Your request to upgrade to a Student account was declined: ${reviewNote}`
+          : 'Your request to upgrade to a Student account was declined. Please verify your matriculation details and try again.',
+        'SYSTEM'
+      );
+      persistServerDb();
+      return res.json({ success: true, request: updatedReq, user: existingUser });
+    }
+
+    // APPROVE path: re-validate format & uniqueness centrally before mutating
+    const validation = validateMatricCredentials(
+      String(upgradeReq.matricNumber || ''),
+      String(upgradeReq.department || ''),
+      String(upgradeReq.level || '')
+    );
+    if (!validation.isValid) {
+      return res.status(400).json({ success: false, error: validation.errorMessage || 'Submitted matric number is invalid.' });
+    }
+    const normalizedMatric = validation.normalizedMatric || normalizeMatricNumber(String(upgradeReq.matricNumber || ''));
+
+    const conflict = findMatricConflict(normalizedMatric, existingUser.id, existingUser.nickname);
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        error: 'Cannot approve: this matriculation number is already registered to another account.',
+      });
+    }
+
+    // Upgrade existing record IN PLACE (same id, nickname, profile, password, history)
+    const updatedUser: any = {
+      ...existingUser,
+      accountType: 'Student',
+      department: String(upgradeReq.department || '').trim(),
+      level: String(upgradeReq.level || '').trim(),
+      matricNumber: normalizedMatric,
+      badgeTitle: !existingUser.badgeTitle || existingUser.badgeTitle === 'Guest' ? 'FUHSI Student' : existingUser.badgeTitle,
+      updatedAt: nowIso,
+    };
+    activeDb.users[userIndex] = updatedUser;
+
+    const updatedReq = {
+      ...upgradeReq,
+      userId: existingUser.id,
+      matricNumber: normalizedMatric,
+      status: 'APPROVED',
+      reviewNote: reviewNote || 'Verified and upgraded to Student account.',
+      reviewedAt: nowIso,
+    };
+    activeDb.verificationRequests[reqIndex] = updatedReq;
+
+    appendUserNotification(
+      existingUser.nickname,
+      'Student Account Upgraded',
+      `Your account has been upgraded to FUHSI Student (${updatedUser.department} • ${updatedUser.level}). You now have full access to Campus Chat and Marketplace.`,
+      'SYSTEM'
+    );
+
+    persistServerDb();
+    return res.json({ success: true, user: updatedUser, request: updatedReq });
+  } catch (err: any) {
+    console.error('[Admin Upgrade Review API] Error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to process upgrade review.' });
+  }
 });
 
 function isUsernameSuperseded(cleanUsername: string): boolean {
@@ -1120,19 +1542,28 @@ app.post('/api/db/sync', (req, res) => {
               }
             }
 
+            // Protect approved Student account status from stale Guest client overwrite
+            const existingIsUpgradedStudent = existing.accountType === 'Student' && Boolean(existing.matricNumber);
+            const resolvedAccountType = existingIsUpgradedStudent
+              ? 'Student'
+              : (incoming.accountType !== undefined ? incoming.accountType : existing.accountType);
+
             userMap.set(matchedKey, {
               ...existing,
               ...incoming,
               id: existing.id || incoming.id,
+              accountType: resolvedAccountType,
               nickname: authoritativeNick,
               emergencyHomePhone: incoming.emergencyHomePhone !== undefined ? incoming.emergencyHomePhone : existing.emergencyHomePhone,
               realName: incoming.realName !== undefined ? incoming.realName : existing.realName,
               studentEmail: incoming.studentEmail !== undefined ? incoming.studentEmail : existing.studentEmail,
-              level: incoming.level !== undefined ? incoming.level : existing.level,
-              department: incoming.department !== undefined ? incoming.department : existing.department,
-              matricNumber: (incoming.matricNumber && incoming.matricNumber.trim()) 
-                ? incoming.matricNumber 
-                : (existing.matricNumber || incoming.matricNumber || ''),
+              level: existingIsUpgradedStudent ? (existing.level || incoming.level) : (incoming.level !== undefined ? incoming.level : existing.level),
+              department: existingIsUpgradedStudent ? (existing.department || incoming.department) : (incoming.department !== undefined ? incoming.department : existing.department),
+              matricNumber: (existingIsUpgradedStudent && existing.matricNumber)
+                ? existing.matricNumber
+                : ((incoming.matricNumber && incoming.matricNumber.trim())
+                    ? normalizeMatricNumber(incoming.matricNumber)
+                    : (existing.matricNumber || incoming.matricNumber || '')),
               bio: incoming.bio !== undefined ? incoming.bio : existing.bio,
               avatarUrl: incoming.avatarUrl !== undefined ? incoming.avatarUrl : existing.avatarUrl,
               avatarKey: incoming.avatarKey || existing.avatarKey,
@@ -1143,11 +1574,24 @@ app.post('/api/db/sync', (req, res) => {
               isVerified: incoming.isVerified !== undefined ? incoming.isVerified : existing.isVerified,
               verificationStatus: incoming.verificationStatus || existing.verificationStatus,
               badgeType: incoming.badgeType !== undefined ? incoming.badgeType : existing.badgeType,
-              badgeTitle: incoming.badgeTitle !== undefined ? incoming.badgeTitle : existing.badgeTitle,
+              badgeTitle: existingIsUpgradedStudent && incoming.badgeTitle === 'Guest'
+                ? (existing.badgeTitle || 'FUHSI Student')
+                : (incoming.badgeTitle !== undefined ? incoming.badgeTitle : existing.badgeTitle),
               reputationScore: incoming.reputationScore !== undefined ? incoming.reputationScore : existing.reputationScore,
               updatedAt: incoming.updatedAt || new Date().toISOString(),
             });
           } else {
+            // Enforce canonical matric uniqueness when adding new users via sync
+            if (incoming.matricNumber && String(incoming.matricNumber).trim()) {
+              const incomingNormMatric = normalizeMatricNumber(String(incoming.matricNumber));
+              const hasMatricDup = Array.from(userMap.values()).some(
+                (ex: any) => ex && ex.matricNumber && normalizeMatricNumber(ex.matricNumber) === incomingNormMatric
+              );
+              if (hasMatricDup) {
+                continue;
+              }
+              incoming.matricNumber = incomingNormMatric;
+            }
             const newKey = inId || inNick || `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
             userMap.set(newKey, incoming);
           }

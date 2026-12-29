@@ -3,7 +3,9 @@ import { Post, Report, VerificationRequest, MarketplaceItem, UserProfile, BadgeT
 import { getStoredUsers, saveStoredUsers, isGuestAccount, isModulaAccount, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, updateUserBadgeAndVerification } from '../utils/userDbUtils';
 import { pushServerDbSync, fetchServerDb, mergeUsers } from '../utils/apiSync';
 import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore } from '../lib/firestoreSync';
-import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2 } from 'lucide-react';
+import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
+import { auth, FIREBASE_ADMIN_EMAIL, signInWithGooglePopup, signOutFirebase, getFirebaseAuthErrorMessage } from '../lib/firebase';
+import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2, LogOut } from 'lucide-react';
 import { VerificationBadge } from '../components/VerificationBadge';
 import { getUserBadgeInfo } from '../utils/verificationUtils';
 import { FUHSI_DEPARTMENTS } from '../components/AuthModal';
@@ -174,6 +176,107 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
   const [studentCurrentPage, setStudentCurrentPage] = useState(1);
   const [selectedStudentForView, setSelectedStudentForView] = useState<UserProfile | null>(null);
   const [deletingUserIdentifier, setDeletingUserIdentifier] = useState<string | null>(null);
+
+  // Firebase Auth Cloud Sync State
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() => auth?.currentUser || null);
+  const [firebaseAuthBusy, setFirebaseAuthBusy] = useState(false);
+  const [firebaseAuthError, setFirebaseAuthError] = useState('');
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => setFirebaseUser(u));
+    return () => unsub();
+  }, []);
+
+  const handleConnectFirebaseGoogle = async () => {
+    setFirebaseAuthError('');
+    setFirebaseAuthBusy(true);
+    try {
+      await signInWithGooglePopup();
+    } catch (err) {
+      setFirebaseAuthError(getFirebaseAuthErrorMessage(err));
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handleDisconnectFirebase = async () => {
+    setFirebaseAuthError('');
+    setFirebaseAuthBusy(true);
+    try {
+      await signOutFirebase();
+    } catch (err) {
+      setFirebaseAuthError(getFirebaseAuthErrorMessage(err));
+    } finally {
+      setFirebaseAuthBusy(false);
+    }
+  };
+
+  // Guest-to-Student Upgrade Review Desk State
+  const [processingUpgradeId, setProcessingUpgradeId] = useState<string | null>(null);
+  const [upgradeReviewNotice, setUpgradeReviewNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [localUpgradeOverrides, setLocalUpgradeOverrides] = useState<Record<string, VerificationRequest>>({});
+
+  const studentUpgradeRequests = useMemo(() => {
+    const base = (verificationRequests || []).filter((r) => r && r.requestType === 'STUDENT_CONVERSION');
+    const merged = base.map((r) => localUpgradeOverrides[r.id] || r);
+    merged.sort((a, b) => {
+      if (a.status === 'PENDING' && b.status !== 'PENDING') return -1;
+      if (a.status !== 'PENDING' && b.status === 'PENDING') return 1;
+      return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+    });
+    return merged;
+  }, [verificationRequests, localUpgradeOverrides]);
+
+  const handleReviewStudentUpgrade = async (reqItem: VerificationRequest, decision: 'APPROVE' | 'DECLINE') => {
+    if (!userProfile?.id) return;
+    setProcessingUpgradeId(reqItem.id);
+    setUpgradeReviewNotice(null);
+    try {
+      const resp = await fetch('/api/admin/review-student-upgrade', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminUserId: userProfile.id,
+          requestId: reqItem.id,
+          decision,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data?.success) {
+        setUpgradeReviewNotice({
+          type: 'error',
+          text: data?.error || `Failed to ${decision.toLowerCase()} upgrade request.`,
+        });
+        return;
+      }
+      if (data.request) {
+        setLocalUpgradeOverrides((prev) => ({ ...prev, [data.request.id]: data.request }));
+      }
+      if (data.user) {
+        const currentUsers = getStoredUsers();
+        const updatedUsers = currentUsers.map((u) =>
+          u.id === data.user.id ? { ...u, ...data.user } : u
+        );
+        saveStoredUsers(updatedUsers);
+        setAllUsersList(updatedUsers);
+      }
+      setUpgradeReviewNotice({
+        type: 'success',
+        text:
+          decision === 'APPROVE'
+            ? `Upgraded ${reqItem.applicantNickname} to Student (${reqItem.department} • ${reqItem.level}) in place — zero duplicate accounts created.`
+            : `Declined upgrade request for ${reqItem.applicantNickname}. Account remains a Guest.`,
+      });
+      window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+    } catch {
+      setUpgradeReviewNotice({
+        type: 'error',
+        text: 'Network error processing upgrade request. Please try again.',
+      });
+    } finally {
+      setProcessingUpgradeId(null);
+    }
+  };
 
   // Dedicated Student Badge & Title Reassigner State
   const [studentBadgeColor, setStudentBadgeColor] = useState<BadgeType>('BLUE');
@@ -740,6 +843,62 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         </div>
       </div>
 
+      {/* FIREBASE CLOUD AUTHENTICATION STATUS */}
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="font-extrabold text-slate-900 text-xs sm:text-sm flex items-center gap-2">
+              <Lock className="w-4 h-4 text-teal-600" />
+              <span>Firestore Cloud Authentication</span>
+              {firebaseUser ? (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">
+                  Connected
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300">
+                  Not Signed In
+                </span>
+              )}
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              {firebaseUser
+                ? `Signed in as ${firebaseUser.email || firebaseUser.uid}${
+                    firebaseUser.email === FIREBASE_ADMIN_EMAIL && firebaseUser.emailVerified
+                      ? ' (Verified Firebase Admin — full cloud sync active)'
+                      : ' (Signed in — admin cloud writes require the verified admin Google account)'
+                  }`
+                : 'Sign in with your Google account to unlock live Firestore database reads, writes, and cross-device sync.'}
+            </p>
+          </div>
+          {firebaseUser ? (
+            <button
+              type="button"
+              disabled={firebaseAuthBusy}
+              onClick={handleDisconnectFirebase}
+              className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              <LogOut size={13} />
+              <span>Sign Out Firebase</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={firebaseAuthBusy}
+              onClick={handleConnectFirebaseGoogle}
+              className="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-xs disabled:opacity-60"
+            >
+              {firebaseAuthBusy ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
+              <span>{firebaseAuthBusy ? 'Connecting...' : 'Sign In with Google'}</span>
+            </button>
+          )}
+        </div>
+        {firebaseAuthError && (
+          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+            {firebaseAuthError}
+          </div>
+        )}
+      </div>
+
       {/* ADMIN TASKS ACTION RADAR & CENTRAL ACTIVITY OVERVIEW */}
       <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-sm space-y-3">
         <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
@@ -902,6 +1061,112 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
             </div>
           </button>
         </div>
+      </div>
+
+      {/* GUEST-TO-STUDENT UPGRADE REQUESTS DESK */}
+      <div id="student-upgrades-desk" className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3">
+        <div className="flex items-center justify-between border-b border-slate-100 pb-2 flex-wrap gap-2">
+          <div>
+            <h2 className="font-bold text-sm flex items-center gap-2 text-teal-900">
+              <GraduationCap className="w-4 h-4 text-teal-600" />
+              <span>Guest-to-Student Upgrade Requests</span>
+              {studentUpgradeRequests.filter((r) => r.status === 'PENDING').length > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-500 text-slate-950">
+                  {studentUpgradeRequests.filter((r) => r.status === 'PENDING').length} pending
+                </span>
+              )}
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Review existing Guest accounts requesting upgrade to Student. Approval updates the existing account in place while preserving username, ID, and history.
+            </p>
+          </div>
+        </div>
+
+        {upgradeReviewNotice && (
+          <div
+            className={`p-2.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+              upgradeReviewNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            <span>{upgradeReviewNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setUpgradeReviewNotice(null)}
+              className="text-current opacity-60 hover:opacity-100 cursor-pointer"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {studentUpgradeRequests.length === 0 ? (
+          <p className="text-xs text-slate-500 py-2">
+            No Guest-to-Student upgrade requests submitted yet.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {studentUpgradeRequests.map((reqItem) => {
+              const isPending = reqItem.status === 'PENDING';
+              const isBusy = processingUpgradeId === reqItem.id;
+              return (
+                <div
+                  key={reqItem.id}
+                  className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-extrabold text-slate-900">{reqItem.applicantNickname}</span>
+                      <span
+                        className={`text-[10px] font-black uppercase px-1.5 py-0.5 rounded ${
+                          reqItem.status === 'APPROVED'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : reqItem.status === 'DECLINED'
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {reqItem.status}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700 font-medium">
+                      {reqItem.department} • <span className="font-bold">{reqItem.level}</span> •{' '}
+                      <span className="font-mono font-bold text-teal-800">{reqItem.matricNumber}</span>
+                    </p>
+                    {reqItem.userId && (
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        Existing Account ID: {reqItem.userId}
+                      </p>
+                    )}
+                  </div>
+                  {isPending && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReviewStudentUpgrade(reqItem, 'APPROVE')}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer flex items-center gap-1"
+                      >
+                        <CheckCircle2 size={13} />
+                        <span>{isBusy ? 'Saving...' : 'Approve Upgrade'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReviewStudentUpgrade(reqItem, 'DECLINE')}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-700 border border-rose-200 text-xs font-bold cursor-pointer flex items-center gap-1"
+                      >
+                        <XCircle size={13} />
+                        <span>Decline</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* PENDING & REGISTERED STUDENT ACCOUNT MANAGEMENT DESK */}

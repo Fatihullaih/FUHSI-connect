@@ -61,16 +61,14 @@ export const FUHSI_DEPARTMENT_MAPPINGS: Record<string, { primary: string; aliase
 
 /**
  * Official Matriculation Year Prefix to Academic Level Mapping
- * New Mapping:
+ * 26/ = 100L
  * 25/ = 200L
  * 24/ = 300L
  * 23/ = 400L
  * 22/ = 500L
- * 
- * Note: 100L students have not been issued matriculation numbers yet.
- * Student registration is currently unavailable for 100L.
  */
 export const MATRIC_YEAR_TO_LEVEL_MAP: Record<string, string> = {
+  '26': '100L',
   '25': '200L',
   '24': '300L',
   '23': '400L',
@@ -78,6 +76,7 @@ export const MATRIC_YEAR_TO_LEVEL_MAP: Record<string, string> = {
 };
 
 export const LEVEL_TO_MATRIC_YEAR_MAP: Record<string, string> = {
+  '100L': '26',
   '200L': '25',
   '300L': '24',
   '400L': '23',
@@ -173,18 +172,15 @@ export interface MatricValidationResult {
   conflictUser?: UserProfile;
 }
 
-export function is100LevelBlocked(level?: string): boolean {
-  if (!level) return false;
-  const clean = level.trim().toUpperCase().replace(/\s*LEVEL$/i, 'L');
-  return clean === '100L';
+export function is100LevelBlocked(_level?: string): boolean {
+  return false;
 }
 
 /**
  * Comprehensive Validation for FUHSI Matriculation Numbers:
- * 1. 100L students are not issued matriculation numbers yet, and cannot register as Student.
- * 2. Matric Year Prefix must match selected Academic Level (25/ = 200L, 24/ = 300L, 23/ = 400L, 22/ = 500L).
- * 3. Course Abbreviation must match the selected Department/Programme (e.g. MLS -> Medical Laboratory Science, MBS -> Medicine and Surgery, MCB -> Microbiology).
- * 4. Matric Year + Course Abbreviation + Selected Level + 3-digit serial number are validated together.
+ * 1. Matric Year Prefix must match selected Academic Level (26/ = 100L, 25/ = 200L, 24/ = 300L, 23/ = 400L, 22/ = 500L).
+ * 2. Course Abbreviation must match the selected Department/Programme (e.g. NSC -> Nursing Science, MLS -> Medical Laboratory Science, MBS -> Medicine and Surgery).
+ * 3. Matric Year + Course Abbreviation + Selected Level + 3-digit serial number are validated together.
  */
 export function validateMatricCredentials(
   matricRaw: string,
@@ -192,14 +188,6 @@ export function validateMatricCredentials(
   level: string
 ): MatricValidationResult {
   const cleanSelectedLevel = (level || '').trim().toUpperCase().replace(/\s*LEVEL$/i, 'L');
-
-  // 100 Level students have not been issued matric numbers yet
-  if (cleanSelectedLevel === '100L') {
-    return {
-      isValid: false,
-      errorMessage: '100l students have not been issued matric numbers yet. Student registration is currently unavailable for 100l You may create a Guest account instead.',
-    };
-  }
 
   if (!matricRaw || !matricRaw.trim()) {
     return {
@@ -226,9 +214,11 @@ export function validateMatricCredentials(
   const parts = norm.split('/');
 
   if (parts.length !== 3) {
+    const examplePrefix = LEVEL_TO_MATRIC_YEAR_MAP[cleanSelectedLevel] || '26';
+    const exampleDept = getDepartmentMapping(department)?.primary || 'NSC';
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Invalid matriculation number format. Use ${examplePrefix}/${exampleDept}/001.`,
       normalizedMatric: norm,
     };
   }
@@ -240,9 +230,10 @@ export function validateMatricCredentials(
   // Strict Matriculation Number Format: XX/XXX/XXX (2 digits / 3 letters / 3 digits)
   // 1. Validate Year Prefix (XX: exactly 2 digits, matching selected Level)
   if (!yearPrefix || !/^\d{2}$/.test(yearPrefix)) {
+    const examplePrefix = LEVEL_TO_MATRIC_YEAR_MAP[cleanSelectedLevel] || '26';
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Invalid matriculation year prefix. ${cleanSelectedLevel} must start with "${examplePrefix}/".`,
       yearPrefix,
       normalizedMatric: norm,
     };
@@ -252,7 +243,7 @@ export function validateMatricCredentials(
   if (!expectedLevel) {
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Unrecognized matriculation prefix "${yearPrefix}/". Supported prefixes: 26 (100L), 25 (200L), 24 (300L), 23 (400L), 22 (500L).`,
       yearPrefix,
       normalizedMatric: norm,
     };
@@ -261,20 +252,21 @@ export function validateMatricCredentials(
   // Enforce Year Prefix must match selected Level
   const cleanExpectedLevel = expectedLevel.trim().toUpperCase().replace(/\s*LEVEL$/i, 'L');
   if (cleanSelectedLevel !== cleanExpectedLevel) {
+    const examplePrefix = LEVEL_TO_MATRIC_YEAR_MAP[cleanSelectedLevel] || yearPrefix;
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Matriculation prefix "${yearPrefix}/" belongs to ${cleanExpectedLevel}, not ${cleanSelectedLevel}. Expected "${examplePrefix}/".`,
       yearPrefix,
       expectedLevel,
       normalizedMatric: norm,
     };
   }
 
-  // 2. Validate Course Abbreviation (XXX: exactly 3 letters matching Department)
-  if (!extractedAbbr || !/^[A-Z]{3}$/.test(extractedAbbr)) {
+  // 2. Validate Course Abbreviation (XXX: 2-4 uppercase letters matching Department)
+  if (!extractedAbbr || !/^[A-Z]{2,4}$/.test(extractedAbbr)) {
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: 'Invalid department abbreviation in matriculation number.',
       yearPrefix,
       expectedLevel,
       extractedAbbr,
@@ -286,7 +278,7 @@ export function validateMatricCredentials(
   if (!deptMapping) {
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: 'Please select a valid FUHSI department.',
       yearPrefix,
       expectedLevel,
       normalizedMatric: norm,
@@ -297,7 +289,7 @@ export function validateMatricCredentials(
   if (!isAbbrAllowed) {
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Department code "${extractedAbbr}" does not match ${deptMapping.name}. Expected "${deptMapping.primary}".`,
       yearPrefix,
       expectedLevel,
       extractedAbbr,
@@ -310,7 +302,7 @@ export function validateMatricCredentials(
   if (!serialNumber || !/^\d{3}$/.test(serialNumber)) {
     return {
       isValid: false,
-      errorMessage: 'Invalid matric number',
+      errorMessage: `Invalid matriculation number ending. Use a 3-digit number (e.g. ${yearPrefix}/${deptMapping.primary}/001).`,
       yearPrefix,
       expectedLevel,
       extractedAbbr,

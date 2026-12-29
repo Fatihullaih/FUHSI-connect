@@ -59,6 +59,8 @@ import {
   purgeAllExceptAdminFromFirestore,
   cleanupModulaFirestoreDoc,
 } from './lib/firestoreSync';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from './lib/firebase';
 import { initTheme, getStoredTheme, setStoredTheme, ThemeMode } from './utils/themeUtils';
 import { getUserBadgeInfo, normalizeBadgeColor } from './utils/verificationUtils';
 import { UserProfile, Post, Comment, MarketplaceItem, VerificationRequest, Report, BadgeType, PollOption, DirectMessage, FollowRecord, CampusNotification } from './types';
@@ -372,6 +374,14 @@ export const App: React.FC = () => {
     return EMPTY_USER_PROFILE;
   });
   const lastProfileSaveTimestampRef = useRef<number>(0);
+  const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth?.currentUser?.uid || null);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseAuthUid(fbUser ? fbUser.uid : null);
+    });
+    return () => unsubscribe();
+  }, []);
   
   const [comments, setComments] = useState<Comment[]>(() => {
     try {
@@ -615,8 +625,9 @@ export const App: React.FC = () => {
     } catch (e) { console.error(e); }
   }, [reports]);
 
-  // Real-time Cloud Firestore Database Listener (Instant Sync across all devices)
+  // Real-time Cloud Firestore Database Listener (attaches as soon as Firebase Auth signs in)
   useEffect(() => {
+    if (!firebaseAuthUid) return;
     let isMounted = true;
 
     // 0. Subscribe Deleted Users (Tombstones) in real-time from Firestore across all devices
@@ -1171,7 +1182,7 @@ export const App: React.FC = () => {
       unsubDirectMessages();
       unsubFollows();
     };
-  }, []);
+  }, [firebaseAuthUid]);
 
   // Periodic Cross-Device Central Database Synchronizer
   useEffect(() => {
@@ -1269,17 +1280,34 @@ export const App: React.FC = () => {
                       ? (prev.emergencyHomePhone || found.emergencyHomePhone || '') 
                       : (found.emergencyHomePhone || prev.emergencyHomePhone || '');
 
+                    const serverUpgradedToStudent =
+                      found.accountType === 'Student' && Boolean(found.matricNumber);
+                    const nextAccountType = serverUpgradedToStudent
+                      ? 'Student'
+                      : (preferLocal ? (prev.accountType || found.accountType) : (found.accountType || prev.accountType));
+                    const nextMatric = isModulaAccount(found)
+                      ? ''
+                      : serverUpgradedToStudent
+                      ? found.matricNumber
+                      : (found.matricNumber || prev.matricNumber || '');
+                    const nextBadgeTitle = serverUpgradedToStudent && prev.badgeTitle === 'Guest'
+                      ? (found.badgeTitle || 'FUHSI Student')
+                      : (found.badgeTitle !== undefined ? found.badgeTitle : prev.badgeTitle);
+
                     if (
                       prev.id === found.id &&
                       prev.nickname === nextNickname &&
+                      prev.accountType === nextAccountType &&
+                      (prev.matricNumber || '') === (nextMatric || '') &&
+                      (prev.badgeTitle || '') === (nextBadgeTitle || '') &&
                       prev.avatarUrl === nextAvatarUrl &&
                       prev.avatarKey === nextAvatarKey &&
                       prev.bio === nextBio &&
                       (prev.realNameHidden || prev.realName || '') === nextRealName &&
                       (prev.studentEmail || '') === nextEmail &&
                       (prev.emergencyHomePhone || '') === nextPhone &&
-                      prev.level === (preferLocal ? prev.level : (found.level || prev.level)) &&
-                      prev.department === (preferLocal ? prev.department : (found.department || prev.department)) &&
+                      prev.level === (preferLocal && !serverUpgradedToStudent ? prev.level : (found.level || prev.level)) &&
+                      prev.department === (preferLocal && !serverUpgradedToStudent ? prev.department : (found.department || prev.department)) &&
                       prev.reputationScore === (found.reputationScore !== undefined ? found.reputationScore : prev.reputationScore) &&
                       prev.isVerified === (found.isVerified !== undefined ? found.isVerified : prev.isVerified) &&
                       prev.isApproved === (found.isApproved !== undefined ? found.isApproved : prev.isApproved) &&
@@ -1287,18 +1315,20 @@ export const App: React.FC = () => {
                     ) {
                       return prev;
                     }
-                    const updated: UserProfile = preferLocal
+                    const updated: UserProfile = preferLocal && !serverUpgradedToStudent
                       ? {
                           ...found,
                           ...prev,
+                          accountType: nextAccountType,
                           nickname: nextNickname,
                           realName: nextRealName,
                           realNameHidden: nextRealName,
                           studentEmail: nextEmail,
                           emergencyHomePhone: nextPhone,
-                          matricNumber: isModulaAccount(prev) ? '' : (found.matricNumber || prev.matricNumber || ''),
+                          matricNumber: nextMatric,
                           department: isModulaAccount(prev) ? '' : (prev.department || found.department || ''),
                           level: isModulaAccount(prev) ? '' : (prev.level || found.level || ''),
+                          badgeTitle: nextBadgeTitle,
                           bio: nextBio,
                           avatarUrl: nextAvatarUrl,
                           avatarKey: nextAvatarKey,
@@ -1313,14 +1343,16 @@ export const App: React.FC = () => {
                       : {
                           ...prev,
                           ...found,
+                          accountType: nextAccountType,
                           nickname: nextNickname,
                           realName: nextRealName,
                           realNameHidden: nextRealName,
                           studentEmail: nextEmail,
                           emergencyHomePhone: nextPhone,
-                          matricNumber: isModulaAccount(found) ? '' : (found.matricNumber || prev.matricNumber || ''),
+                          matricNumber: nextMatric,
                           department: isModulaAccount(found) ? '' : (found.department || prev.department || ''),
                           level: isModulaAccount(found) ? '' : (found.level || prev.level || ''),
+                          badgeTitle: nextBadgeTitle,
                           bio: nextBio,
                           avatarUrl: nextAvatarUrl,
                           avatarKey: nextAvatarKey,
@@ -4858,6 +4890,7 @@ export const App: React.FC = () => {
                       allComments={comments}
                       allFollows={allFollows}
                       allUsers={allUsers}
+                      verificationRequests={verificationRequests}
                       bookmarkedPostIds={myBookmarkedPostIds}
                       initialOpenSettings={(item as any)?.initialOpenSettings}
                       initialSettingsSubpage={(item as any)?.initialSettingsSubpage}
@@ -5014,6 +5047,7 @@ export const App: React.FC = () => {
                     allComments={comments}
                     allFollows={allFollows}
                     allUsers={allUsers}
+                    verificationRequests={verificationRequests}
                     bookmarkedPostIds={myBookmarkedPostIds}
                     onSaveProfile={(nickname, department, level, bio, avatarKey, emergencyPhone, avatarUrl, realName, studentEmail) => {
                       return handleSaveUserProfile(nickname, department, level, bio, avatarKey, emergencyPhone, avatarUrl, realName, studentEmail);

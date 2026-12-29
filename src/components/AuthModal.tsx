@@ -4,8 +4,9 @@ import { UserProfile } from '../types';
 import { getStoredUsers, upsertUser, updateUserPassword, unmarkUserPermanentlyDeleted, isUserPermanentlyDeleted, isModulaAccount, sanitizeModulaProfile } from '../utils/userDbUtils';
 import { fetchServerDb, mergeUsers, pushServerDbSync } from '../utils/apiSync';
 import { isDemoUser, isDemoNickname } from '../utils/postGenerator';
-import { validateMatricCredentials, checkMatricUniqueness, normalizeMatricNumber, LEVEL_TO_MATRIC_YEAR_MAP, FUHSI_DEPARTMENT_MAPPINGS } from '../utils/matricValidation';
+import { validateMatricCredentials, checkMatricUniqueness, normalizeMatricNumber, LEVEL_TO_MATRIC_YEAR_MAP, getDepartmentMapping } from '../utils/matricValidation';
 import { saveUserToFirestore, fetchUsersFromFirestore } from '../lib/firestoreSync';
+import { signInWithGooglePopup, getFirebaseAuthErrorMessage, FIREBASE_ADMIN_EMAIL } from '../lib/firebase';
 import { AvatarIcon } from './AvatarIcon';
 import { 
   ShieldCheck, 
@@ -127,6 +128,80 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [isAdminPortal, setIsAdminPortal] = useState(false);
   const [loginAuthStage, setLoginAuthStage] = useState<'idle' | 'authenticating' | 'confirmed'>('idle');
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
+  const [googleAuthNotice, setGoogleAuthNotice] = useState('');
+
+  const handleGoogleSignIn = async () => {
+    setErrorMessage('');
+    setGoogleAuthNotice('');
+    setIsGoogleSigningIn(true);
+    try {
+      const cred = await signInWithGooglePopup();
+      const fbUser = cred.user;
+      const fbEmail = (fbUser.email || '').trim().toLowerCase();
+
+      // 1. Authorized Firebase Admin -> sign in as @modula with full Firestore access
+      if (fbEmail === FIREBASE_ADMIN_EMAIL.toLowerCase() && fbUser.emailVerified) {
+        const modulaAdmin: UserProfile = sanitizeModulaProfile({
+          id: 'usr_admin_modula',
+          nickname: '@modula',
+          accountType: 'Admin',
+          realName: 'Administrator',
+          studentEmail: fbUser.email || FIREBASE_ADMIN_EMAIL,
+          department: '',
+          level: '',
+          matricNumber: '',
+          bio: 'Platform Administrator (@modula).',
+          avatarKey: '1',
+          badgeType: 'GOLD',
+          badgeTitle: 'Official Admin',
+          reputationScore: 9999,
+          isVerified: true,
+          isApproved: true,
+          isAdmin: true,
+        });
+        upsertUser(modulaAdmin);
+        localStorage.setItem('fuhsi_active_user', JSON.stringify(modulaAdmin));
+        onLoginSuccess(modulaAdmin);
+        onClose();
+        return;
+      }
+
+      // 2. Match an existing central user by email
+      const serverDb = await fetchServerDb().catch(() => null);
+      const localUsers = getStoredUsers();
+      const pool = serverDb && Array.isArray(serverDb.users) ? mergeUsers(localUsers, serverDb.users) : localUsers;
+      const matched = pool.find(
+        (u) => u && u.studentEmail && u.studentEmail.trim().toLowerCase() === fbEmail
+      );
+
+      if (matched) {
+        const userToLogin: UserProfile = isModulaAccount(matched)
+          ? sanitizeModulaProfile(matched)
+          : {
+              ...matched,
+              accountType: matched.accountType || (matched.isAdmin ? 'Admin' : (matched.badgeTitle === 'Guest' ? 'Guest' : 'Student')),
+            };
+        upsertUser(userToLogin);
+        localStorage.setItem('fuhsi_active_user', JSON.stringify(userToLogin));
+        onLoginSuccess(userToLogin);
+        onClose();
+        return;
+      }
+
+      // 3. Connected to Firebase Auth, no matching username yet
+      setGoogleAuthNotice(
+        `Signed in to Firebase as ${fbUser.email || 'Google user'} (cloud sync enabled). Please sign in with your campus username or create an account using this email.`
+      );
+      if (fbUser.email) {
+        setStudentEmail(fbUser.email);
+      }
+    } catch (err) {
+      setErrorMessage(getFirebaseAuthErrorMessage(err));
+    } finally {
+      setIsGoogleSigningIn(false);
+    }
+  };
 
   // Forgot Password Recovery Flow State (No OTP)
   const [forgotStep, setForgotStep] = useState<'IDENTIFY' | 'VERIFY_SECURITY' | 'NEW_PASSWORD'>('IDENTIFY');
@@ -253,10 +328,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setErrorMessage('Please select your Level.');
         return;
       }
-      if (level === '100L') {
-        setErrorMessage('100l students have not been issued matric numbers yet. Student registration is currently unavailable for 100l You may create a Guest account instead.');
-        return;
-      }
       if (!matricNumber.trim()) {
         setErrorMessage('Matric Number is required for Student registration.');
         return;
@@ -332,54 +403,68 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         password: regPassword,
       } = validatedRegPayload;
 
-      // Create new user profile with selected account type
-      const newUserProfile: UserProfile = {
-        id: `usr_${Date.now()}`,
-        nickname: cleanNickname,
-        accountType: regAccountType,
-        realName: cleanRealName,
-        studentEmail: cleanEmail || undefined,
-        matricNumber: regAccountType === 'Student' ? matricTrimmed : undefined,
-        emergencyHomePhone: cleanPhone,
-        department: regAccountType === 'Student' ? regDept : '',
-        level: regAccountType === 'Student' ? regLevel : '',
-        bio: '',
-        avatarKey,
-        badgeType: 'GREEN',
-        badgeTitle: regAccountType === 'Student' ? 'FUHSI Student' : 'Guest',
-        reputationScore: 20,
-        isVerified: false,
-        isApproved: true,
-        isDeclined: false,
-        isAdmin: false,
-        strikes: 0,
-        isBanned: false,
-        savedPassword: regPassword,
-        password: regPassword,
-        joinedDate: new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(new Date()),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
-      // Clear any tombstone if user is registering afresh
+      // Register authoritatively against the central server database first.
+      // Do NOT silently create an isolated localStorage-only account if registration fails.
+      let registerResponse: Response;
       try {
-        unmarkUserPermanentlyDeleted({ id: newUserProfile.id, nickname: cleanNickname, studentEmail: cleanEmail, matricNumber: matricTrimmed });
+        registerResponse = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            nickname: cleanNickname,
+            accountType: regAccountType,
+            realName: cleanRealName,
+            studentEmail: cleanEmail || undefined,
+            matricNumber: regAccountType === 'Student' ? matricTrimmed : undefined,
+            emergencyHomePhone: cleanPhone,
+            department: regAccountType === 'Student' ? regDept : '',
+            level: regAccountType === 'Student' ? regLevel : '',
+            avatarKey,
+            password: regPassword,
+          }),
+        });
+      } catch {
+        setShowRegisterConfirm(false);
+        setErrorMessage('Unable to reach the central registration server. Please check your connection and try again.');
+        return;
+      }
+
+      const contentType = registerResponse.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setShowRegisterConfirm(false);
+        setErrorMessage(`Unable to reach the registration service (HTTP ${registerResponse.status}). Please open the live app server.`);
+        return;
+      }
+
+      const regResult = await registerResponse.json();
+      if (!registerResponse.ok || !regResult?.success || !regResult?.user) {
+        setShowRegisterConfirm(false);
+        if (regResult?.conflictField === 'matricNumber') {
+          setMatricConflictDetected(true);
+          setMatricConflictValue(matricTrimmed);
+        }
+        setErrorMessage(regResult?.error || 'Registration could not be completed. Please review your details.');
+        return;
+      }
+
+      const newUserProfile: UserProfile = regResult.user as UserProfile;
+
+      // Clear any local tombstone now that server confirmed registration
+      try {
+        unmarkUserPermanentlyDeleted({
+          id: newUserProfile.id,
+          nickname: newUserProfile.nickname,
+          studentEmail: newUserProfile.studentEmail,
+          matricNumber: newUserProfile.matricNumber,
+        });
       } catch (err) {
         console.error(err);
       }
 
-      // Store user permanently in local and cloud DB
+      // Mirror centrally created account into local cache and Firestore (when authenticated)
       upsertUser(newUserProfile);
       localStorage.setItem('fuhsi_active_user', JSON.stringify(newUserProfile));
-
-      try {
-        await Promise.all([
-          saveUserToFirestore(newUserProfile).catch(console.error),
-          pushServerDbSync({ users: [newUserProfile], unDeleteUserNicknames: [cleanNickname], unDeleteUserIds: [newUserProfile.id] } as any).catch(console.error),
-        ]);
-      } catch (syncErr) {
-        console.error('Registration background sync notice:', syncErr);
-      }
+      saveUserToFirestore(newUserProfile).catch(() => {});
 
       try {
         window.dispatchEvent(new CustomEvent('fuhsi_users_updated', { detail: newUserProfile }));
@@ -645,6 +730,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       let userToLogin: UserProfile = {
         id: matchedUser.id,
         nickname: matchedUser.nickname,
+        accountType: matchedUser.accountType || (matchedUser.isAdmin ? 'Admin' : (matchedUser.badgeTitle === 'Guest' ? 'Guest' : 'Student')),
         realName: matchedUser.realName,
         studentEmail: matchedUser.studentEmail,
         matricNumber: matchedUser.matricNumber,
@@ -1299,12 +1385,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <select
                         value={level}
                         onChange={(e) => {
-                          const newLevel = e.target.value;
-                          setLevel(newLevel);
+                          setLevel(e.target.value);
                           setErrorMessage('');
-                          if (newLevel === '100L') {
-                            setMatricNumber('');
-                          }
                         }}
                         className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
                       >
@@ -1317,54 +1399,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </select>
                     </div>
 
-                    {level !== '100L' && (
-                      <div>
-                        <label className="block text-xs font-bold text-slate-800 mb-1">
-                          Matric Number <span className="text-rose-500">*</span>
-                        </label>
-                        <input
-                          type="text"
-                          value={matricNumber}
-                          onChange={(e) => {
-                            setMatricNumber(e.target.value);
-                            setMatricConflictDetected(false);
-                            setErrorMessage('');
-                          }}
-                          placeholder=""
-                          autoComplete="off"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 100L Notice and Option to create Guest account instead */}
-                  {level === '100L' && (
-                    <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5 animate-in fade-in">
-                      <div className="flex items-start gap-2">
-                        <Info size={16} className="text-amber-700 shrink-0 mt-0.5" />
-                        <p className="text-xs text-amber-950 font-semibold leading-relaxed">
-                          100l students have not been issued matric numbers yet. Student registration is currently unavailable for 100l You may create a Guest account instead.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountType('Guest');
-                          setLevel('');
-                          setDepartment('');
-                          setMatricNumber('');
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800 mb-1">
+                        Matric Number <span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={matricNumber}
+                        onChange={(e) => {
+                          setMatricNumber(e.target.value);
+                          setMatricConflictDetected(false);
                           setErrorMessage('');
                         }}
-                        className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white font-extrabold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-                      >
-                        <UserPlus size={14} />
-                        <span>Create Guest Account</span>
-                      </button>
+                        placeholder={
+                          level
+                            ? `${LEVEL_TO_MATRIC_YEAR_MAP[level] || '26'}/${getDepartmentMapping(department)?.primary || 'NSC'}/001`
+                            : 'e.g. 26/NSC/001'
+                        }
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase text-slate-900 focus:bg-white focus:border-teal-500 focus:outline-none"
+                      />
                     </div>
-                  )}
+                  </div>
                 </>
               )}
 
@@ -1419,11 +1477,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               {/* Submit Registration Button */}
               <button
                 type="submit"
-                disabled={isSubmitting || (accountType === 'Student' && level === '100L')}
+                disabled={isSubmitting}
                 className="w-full py-3 px-4 bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 mt-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <CheckCircle2 size={16} />
-                <span>{accountType === 'Student' && level === '100L' ? 'Student Registration Unavailable for 100L' : 'Create Account'}</span>
+                <span>Create Account</span>
               </button>
 
               <div className="text-center pt-2 border-t border-slate-100">
@@ -1582,6 +1640,45 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <>
                     <LogIn size={16} />
                     <span>Login</span>
+                  </>
+                )}
+              </button>
+
+              {googleAuthNotice && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold leading-relaxed">
+                  {googleAuthNotice}
+                </div>
+              )}
+
+              <div className="relative py-1">
+                <div className="absolute inset-0 flex items-center">
+                  <div className="w-full border-t border-slate-200" />
+                </div>
+                <div className="relative flex justify-center text-[10px] uppercase font-bold tracking-wider">
+                  <span className="bg-white px-2 text-slate-400">Or Firestore Cloud Auth</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={isGoogleSigningIn || isSubmitting}
+                onClick={handleGoogleSignIn}
+                className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 active:bg-slate-100 text-slate-800 border border-slate-300 font-bold text-xs rounded-xl shadow-2xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+              >
+                {isGoogleSigningIn ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin text-teal-700" />
+                    <span>Connecting to Google...</span>
+                  </>
+                ) : (
+                  <>
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+                      <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/>
+                      <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"/>
+                      <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+                    </svg>
+                    <span>Continue with Google (Admin / Cloud Sync)</span>
                   </>
                 )}
               </button>
