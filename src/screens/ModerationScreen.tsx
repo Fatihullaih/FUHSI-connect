@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Post, Report, VerificationRequest, MarketplaceItem, UserProfile, BadgeType, CampusNotification } from '../types';
 import { getStoredUsers, saveStoredUsers, isGuestAccount, isModulaAccount, markUserPermanentlyDeleted, purgeAccountPermanently, purgeAccountPermanentlyAsync, updateUserBadgeAndVerification } from '../utils/userDbUtils';
 import { pushServerDbSync, fetchServerDb, mergeUsers } from '../utils/apiSync';
-import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore } from '../lib/firestoreSync';
+import { deleteUserFromFirestore, subscribeVerificationFee, saveVerificationFeeToFirestore, saveUserToFirestore, saveUsersBatchToFirestore, saveVerificationRequestToFirestore, fetchUsersFromFirestore, pushUsersToFirestoreChecked } from '../lib/firestoreSync';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { auth, FIREBASE_ADMIN_EMAIL, signInWithGooglePopup, signOutFirebase, getFirebaseAuthErrorMessage } from '../lib/firebase';
 import { Shield, Lock, Search, Eye, CheckCircle2, XCircle, AlertTriangle, MessageSquare, Send, Award, RefreshCw, Key, Check, UserCheck, ShoppingBag, PhoneCall, AlertCircle, Mail, ShieldAlert, Info, Trash2, ChevronLeft, ChevronRight, X, GraduationCap, Building2, User, Loader2, LogOut } from 'lucide-react';
@@ -181,6 +181,8 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() => auth?.currentUser || null);
   const [firebaseAuthBusy, setFirebaseAuthBusy] = useState(false);
   const [firebaseAuthError, setFirebaseAuthError] = useState('');
+  const [firebaseSyncBusy, setFirebaseSyncBusy] = useState<'pull' | 'push' | null>(null);
+  const [firebaseSyncNotice, setFirebaseSyncNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => setFirebaseUser(u));
@@ -201,6 +203,7 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
 
   const handleDisconnectFirebase = async () => {
     setFirebaseAuthError('');
+    setFirebaseSyncNotice(null);
     setFirebaseAuthBusy(true);
     try {
       await signOutFirebase();
@@ -208,6 +211,54 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
       setFirebaseAuthError(getFirebaseAuthErrorMessage(err));
     } finally {
       setFirebaseAuthBusy(false);
+    }
+  };
+
+  const handlePullUsersFromFirestore = async () => {
+    setFirebaseSyncNotice(null);
+    setFirebaseSyncBusy('pull');
+    try {
+      const cloudUsers = await fetchUsersFromFirestore();
+      if (cloudUsers.length > 0) {
+        const merged = mergeUsers(getStoredUsers(), cloudUsers);
+        saveStoredUsers(merged);
+        setAllUsersList(merged);
+        await pushServerDbSync({ users: cloudUsers }).catch(() => {});
+        window.dispatchEvent(new CustomEvent('fuhsi_users_updated'));
+      }
+      setFirebaseSyncNotice({
+        type: 'success',
+        text: `Pulled ${cloudUsers.length} account${cloudUsers.length === 1 ? '' : 's'} from Firestore.`,
+      });
+    } catch (err: any) {
+      setFirebaseSyncNotice({
+        type: 'error',
+        text: err?.message || 'Unable to read accounts from Firestore.',
+      });
+    } finally {
+      setFirebaseSyncBusy(null);
+    }
+  };
+
+  const handlePushUsersToFirestore = async () => {
+    setFirebaseSyncNotice(null);
+    setFirebaseSyncBusy('push');
+    try {
+      const sourceUsers = allUsersList.length > 0 ? allUsersList : getStoredUsers();
+      const result = await pushUsersToFirestoreChecked(sourceUsers);
+      if (result.ok) {
+        setFirebaseSyncNotice({
+          type: 'success',
+          text: `Synced ${result.count} account${result.count === 1 ? '' : 's'} to Firestore (passwords stripped for security).`,
+        });
+      } else {
+        setFirebaseSyncNotice({
+          type: 'error',
+          text: result.error || 'Failed to sync accounts to Firestore.',
+        });
+      }
+    } finally {
+      setFirebaseSyncBusy(null);
     }
   };
 
@@ -895,6 +946,41 @@ export const ModerationScreen: React.FC<ModerationScreenProps> = ({
         {firebaseAuthError && (
           <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
             {firebaseAuthError}
+          </div>
+        )}
+        {firebaseUser && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              disabled={firebaseSyncBusy !== null}
+              onClick={handlePullUsersFromFirestore}
+              className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={12} className={firebaseSyncBusy === 'pull' ? 'animate-spin' : ''} />
+              <span>{firebaseSyncBusy === 'pull' ? 'Pulling...' : 'Pull Users from Firestore'}</span>
+            </button>
+            {firebaseUser.email === FIREBASE_ADMIN_EMAIL && firebaseUser.emailVerified && (
+              <button
+                type="button"
+                disabled={firebaseSyncBusy !== null}
+                onClick={handlePushUsersToFirestore}
+                className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw size={12} className={firebaseSyncBusy === 'push' ? 'animate-spin' : ''} />
+                <span>{firebaseSyncBusy === 'push' ? 'Syncing...' : `Sync ${allUsersList.length || 0} Users to Firestore`}</span>
+              </button>
+            )}
+          </div>
+        )}
+        {firebaseSyncNotice && (
+          <div
+            className={`p-2.5 rounded-xl border text-xs font-semibold ${
+              firebaseSyncNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
+            }`}
+          >
+            {firebaseSyncNotice.text}
           </div>
         )}
       </div>

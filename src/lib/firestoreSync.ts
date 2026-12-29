@@ -277,6 +277,53 @@ export async function saveUsersBatchToFirestore(users: UserProfile[]): Promise<v
 }
 
 /**
+ * Push users to Firestore explicitly (admin-initiated) and return honest success/error status.
+ */
+export async function pushUsersToFirestoreChecked(
+  users: UserProfile[]
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  if (!hasFirebaseAuth()) {
+    return { ok: false, count: 0, error: 'Please sign in with Google first.' };
+  }
+  if (!isFirebaseAdmin()) {
+    return { ok: false, count: 0, error: `Admin write requires signing in with the verified ${FIREBASE_ADMIN_EMAIL} Google account.` };
+  }
+  const nonDemoUsers = (users || []).filter((u) => u && !isDemoUser(u) && !isDemoNickname(u.nickname));
+  if (nonDemoUsers.length === 0) {
+    return { ok: true, count: 0 };
+  }
+  try {
+    const chunkSize = 400;
+    const nowIso = new Date().toISOString();
+    for (let i = 0; i < nonDemoUsers.length; i += chunkSize) {
+      const chunk = nonDemoUsers.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      chunk.forEach((rawUser) => {
+        const user = isModulaAccount(rawUser) ? sanitizeModulaProfile(rawUser) : rawUser;
+        const docId = user.id || user.nickname.toLowerCase().replace(/[^a-z0-9_]/g, '');
+        const cleanUser = stripPasswordsForFirestore(
+          sanitizeForFirestore({
+            ...user,
+            id: user.id || docId,
+            updatedAt: user.updatedAt || nowIso,
+          })
+        );
+        batch.set(doc(db, USERS_COL, docId), cleanUser, { merge: true });
+      });
+      await batch.commit();
+    }
+    return { ok: true, count: nonDemoUsers.length };
+  } catch (err: any) {
+    logFirestoreError(err, OperationType.WRITE, USERS_COL);
+    return {
+      ok: false,
+      count: 0,
+      error: err?.message || 'Firestore write failed. Please check your Firestore security rules.',
+    };
+  }
+}
+
+/**
  * Fetch all registered users from Firestore database
  */
 export async function fetchUsersFromFirestore(): Promise<UserProfile[]> {
